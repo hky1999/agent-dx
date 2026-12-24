@@ -9,6 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
 mod authority;
+mod capture_inputs;
 mod events;
 mod lifecycle;
 pub(super) use authority::{AuthorityCheck, AuthorityResult};
