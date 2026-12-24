@@ -342,7 +342,7 @@ impl Controller {
                             .cooperation
                             .abort_unstarted(&self.record, &operation.id)
                             .await?;
-                        let references = checkpoint.store.capture_references(&path)?;
+                        let references = checkpoint.store.capture_references(&path).await?;
                         checkpoint.store.discard_staged(&path).await?;
                         self.record.execution_artifacts.retain(|artifact| {
                             !references

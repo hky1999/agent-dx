@@ -70,7 +70,7 @@ pub trait CheckpointAccess: Send + Sync {
     async fn begin_capture(&self) -> Result<PathBuf>;
     /// Durable input reservations recorded before a running capture starts.
     /// Zero size denotes an incomplete capture, which must never be restored.
-    fn capture_references(&self, staged: &Path) -> Result<Vec<CheckpointArtifact>> {
+    async fn capture_references(&self, staged: &Path) -> Result<Vec<CheckpointArtifact>> {
         Ok(vec![CheckpointArtifact {
             storage: "local".into(),
             scope: String::new(),

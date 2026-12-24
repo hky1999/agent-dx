@@ -33,7 +33,7 @@ impl CheckpointAccess for ReservedStore {
         std::fs::create_dir(path.join("runsc")).unwrap();
         Ok(path)
     }
-    fn capture_references(&self, path: &Path) -> Result<Vec<CheckpointArtifact>> {
+    async fn capture_references(&self, path: &Path) -> Result<Vec<CheckpointArtifact>> {
         Ok(vec![CheckpointArtifact {
             storage: "shared".into(),
             scope: SCOPE.into(),
@@ -48,7 +48,7 @@ impl CheckpointAccess for ReservedStore {
         self.seal(path).await
     }
     async fn seal(&self, path: &Path) -> Result<CheckpointArtifact> {
-        let mut artifact = self.capture_references(path)?.remove(0);
+        let mut artifact = self.capture_references(path).await?.remove(0);
         artifact.size_bytes = self.local.seal(path).await?.size_bytes;
         Ok(artifact)
     }

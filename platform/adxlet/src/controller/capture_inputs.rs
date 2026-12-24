@@ -76,7 +76,7 @@ impl Controller {
                 .await
                 .map_err(|e| Error::Unavailable(e.to_string()))?
             {
-                let references = store.capture_references(staged)?;
+                let references = store.capture_references(staged).await?;
                 let [reserved] = references.as_slice() else {
                     return Err(Error::Conflict);
                 };

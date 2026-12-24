@@ -15,6 +15,7 @@ struct Manifest {
     files: Vec<(PathBuf, u64)>,
 }
 
+#[derive(Clone)]
 pub struct FilesystemCheckpointStore {
     alias: String,
     scope: String,
@@ -113,6 +114,65 @@ impl FilesystemCheckpointStore {
             .ok_or_else(|| Error::Invalid("invalid capture identity".into()))?;
         uuid::Uuid::parse_str(id).map_err(io_error)?;
         Ok(id.into())
+    }
+    // Verify the mount, scope and inventory together on a blocking worker.
+    // A single-threaded node must keep polling RPCs while shared I/O waits.
+    fn checked_restore(&self, artifact: &CheckpointArtifact) -> Result<RestoreAccess> {
+        let path = self.artifact_path(artifact)?;
+        if artifact.size_bytes == 0 {
+            return Err(Error::Invalid(
+                "incomplete capture cannot be restored".into(),
+            ));
+        }
+        use std::io::Read;
+        let manifest_file = std::fs::File::open(
+            self.root
+                .join("manifests")
+                .join(format!("{}.json", artifact.location)),
+        )
+        .map_err(io_error)?;
+        let mut bytes = Vec::new();
+        manifest_file
+            .take(4 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(io_error)?;
+        if bytes.len() > 4 * 1024 * 1024 {
+            return Err(Error::Invalid("manifest too large".into()));
+        }
+        let manifest: Manifest = serde_json::from_slice(&bytes).map_err(io_error)?;
+        if manifest.version != 1 || manifest.size_bytes != artifact.size_bytes {
+            return Err(Error::Conflict);
+        }
+        let canonical = std::fs::canonicalize(&path).map_err(io_error)?;
+        if canonical != path {
+            return Err(Error::Invalid("artifact directory is a symlink".into()));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut total = 0u64;
+        // No content scan or copying: the filesystem resolves data on demand.
+        for (file, size) in &manifest.files {
+            if file.as_os_str().is_empty()
+                || !file.components().all(|c| matches!(c, Component::Normal(_)))
+            {
+                return Err(Error::Invalid("invalid manifest path".into()));
+            }
+            if !seen.insert(file) {
+                return Err(Error::Invalid("duplicate manifest file".into()));
+            }
+            let resolved = std::fs::canonicalize(path.join(file)).map_err(io_error)?;
+            if resolved != path.join(file) {
+                return Err(Error::Invalid("symlink in artifact path".into()));
+            }
+            total = total.checked_add(*size).ok_or(Error::Conflict)?;
+            let m = std::fs::symlink_metadata(path.join(file)).map_err(io_error)?;
+            if !m.is_file() || m.len() != *size {
+                return Err(Error::Conflict);
+            }
+        }
+        if total != artifact.size_bytes {
+            return Err(Error::Conflict);
+        }
+        Ok(RestoreAccess::local(path))
     }
     /// Called only by Coordinator after closing new references and checking all owners.
     pub async fn reclaim(&self, artifact: &CheckpointArtifact) -> Result<()> {
@@ -248,13 +308,20 @@ impl CheckpointAccess for FilesystemCheckpointStore {
         }
         Ok(())
     }
-    fn capture_references(&self, staged: &Path) -> Result<Vec<CheckpointArtifact>> {
-        Ok(vec![CheckpointArtifact {
-            storage: self.alias.clone(),
-            scope: self.scope.clone(),
-            location: self.staged_id(staged)?,
-            size_bytes: 0,
-        }])
+    async fn capture_references(&self, staged: &Path) -> Result<Vec<CheckpointArtifact>> {
+        let store = self.clone();
+        let staged = staged.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let location = store.staged_id(&staged)?;
+            Ok(vec![CheckpointArtifact {
+                storage: store.alias,
+                scope: store.scope,
+                location,
+                size_bytes: 0,
+            }])
+        })
+        .await
+        .map_err(io_error)?
     }
     async fn begin_capture(&self) -> Result<PathBuf> {
         self.ready()?;
@@ -285,12 +352,13 @@ impl CheckpointAccess for FilesystemCheckpointStore {
         self.seal(staged).await
     }
     async fn seal(&self, staged: &Path) -> Result<CheckpointArtifact> {
-        let id = self.staged_id(staged)?;
+        let store = self.clone();
         let staged = staged.to_owned();
-        let root = self.root.clone();
-        let alias = self.alias.clone();
-        let scope = self.scope.clone();
         tokio::task::spawn_blocking(move || {
+            let id = store.staged_id(&staged)?;
+            let Self {
+                root, alias, scope, ..
+            } = store;
             let size = scan(&staged)?;
             if size == 0 {
                 return Err(Error::Invalid("empty checkpoint".into()));
@@ -334,67 +402,11 @@ impl CheckpointAccess for FilesystemCheckpointStore {
         .map_err(io_error)?
     }
     async fn prepare_restore(&self, artifact: &CheckpointArtifact) -> Result<RestoreAccess> {
-        let path = self.artifact_path(artifact)?;
-        if artifact.size_bytes == 0 {
-            return Err(Error::Invalid(
-                "incomplete capture cannot be restored".into(),
-            ));
-        }
-        use tokio::io::AsyncReadExt;
-        let manifest_file = tokio::fs::File::open(
-            self.root
-                .join("manifests")
-                .join(format!("{}.json", artifact.location)),
-        )
-        .await
-        .map_err(io_error)?;
-        let mut bytes = Vec::new();
-        manifest_file
-            .take(4 * 1024 * 1024 + 1)
-            .read_to_end(&mut bytes)
+        let store = self.clone();
+        let artifact = artifact.clone();
+        tokio::task::spawn_blocking(move || store.checked_restore(&artifact))
             .await
-            .map_err(io_error)?;
-        if bytes.len() > 4 * 1024 * 1024 {
-            return Err(Error::Invalid("manifest too large".into()));
-        }
-        let manifest: Manifest = serde_json::from_slice(&bytes).map_err(io_error)?;
-        if manifest.version != 1 || manifest.size_bytes != artifact.size_bytes {
-            return Err(Error::Conflict);
-        }
-        let canonical = tokio::fs::canonicalize(&path).await.map_err(io_error)?;
-        if canonical != path {
-            return Err(Error::Invalid("artifact directory is a symlink".into()));
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        let mut total = 0u64;
-        // No content scan or copying: the filesystem resolves data on demand.
-        for (file, size) in &manifest.files {
-            if file.as_os_str().is_empty()
-                || !file.components().all(|c| matches!(c, Component::Normal(_)))
-            {
-                return Err(Error::Invalid("invalid manifest path".into()));
-            }
-            if !seen.insert(file) {
-                return Err(Error::Invalid("duplicate manifest file".into()));
-            }
-            let resolved = tokio::fs::canonicalize(path.join(file))
-                .await
-                .map_err(io_error)?;
-            if resolved != path.join(file) {
-                return Err(Error::Invalid("symlink in artifact path".into()));
-            }
-            total = total.checked_add(*size).ok_or(Error::Conflict)?;
-            let m = tokio::fs::symlink_metadata(path.join(file))
-                .await
-                .map_err(io_error)?;
-            if !m.is_file() || m.len() != *size {
-                return Err(Error::Conflict);
-            }
-        }
-        if total != artifact.size_bytes {
-            return Err(Error::Conflict);
-        }
-        Ok(RestoreAccess::local(path))
+            .map_err(io_error)?
     }
     async fn validate_artifact(&self, artifact: &CheckpointArtifact) -> Result<()> {
         self.prepare_restore(artifact).await.map(|_| ())
@@ -406,6 +418,57 @@ impl CheckpointAccess for FilesystemCheckpointStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn queued_filesystem_operations_check_scope_on_the_worker() {
+        // Hold the only blocking worker. All three operations must defer even the
+        // namespace read until they actually get to run on that worker.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = FilesystemCheckpointStore::open(
+                "shared".into(),
+                tmp.path().into(),
+                "checkpoints".into(),
+                false,
+            )
+            .unwrap();
+            let captured = store.begin_capture().await.unwrap();
+            std::fs::write(captured.join("memory"), b"memory").unwrap();
+            let artifact = store.seal(&captured).await.unwrap();
+            let pending = store.begin_capture().await.unwrap();
+            std::fs::write(pending.join("memory"), b"next").unwrap();
+
+            let (release, blocked) = std::sync::mpsc::channel();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                blocked.recv_timeout(std::time::Duration::from_secs(10))
+            });
+            ready.await.unwrap();
+            let mut references = store.capture_references(&pending);
+            let mut seal = store.seal(&pending);
+            let mut restore = store.prepare_restore(&artifact);
+            assert!(futures_util::poll!(&mut references).is_pending());
+            assert!(futures_util::poll!(&mut seal).is_pending());
+            assert!(futures_util::poll!(&mut restore).is_pending());
+            std::fs::write(
+                store.root.join("store-scope"),
+                uuid::Uuid::new_v4().to_string(),
+            )
+            .unwrap();
+            release.send(()).unwrap();
+            worker.await.unwrap().unwrap();
+            assert!(matches!(references.await, Err(Error::Invalid(_))));
+            let sealed = seal.await;
+            let restored = restore.await;
+            assert!(matches!(sealed, Err(Error::Invalid(_))));
+            assert!(matches!(restored, Err(Error::Invalid(_))));
+        });
+    }
+
     #[tokio::test]
     async fn shared_scope_binds_captures_to_the_physical_namespace() {
         let root = tempfile::tempdir().unwrap();
@@ -484,7 +547,7 @@ mod tests {
         )
         .unwrap();
         let path = store.begin_capture().await.unwrap();
-        let reserved = store.capture_references(&path).unwrap().remove(0);
+        let reserved = store.capture_references(&path).await.unwrap().remove(0);
         std::fs::write(path.join("partial-memory"), b"incomplete").unwrap();
         assert!(store.prepare_restore(&reserved).await.is_err());
         store.reclaim(&reserved).await.unwrap();
@@ -502,7 +565,7 @@ mod tests {
         )
         .unwrap();
         let path = store.begin_capture().await.unwrap();
-        let reserved = store.capture_references(&path).unwrap().remove(0);
+        let reserved = store.capture_references(&path).await.unwrap().remove(0);
         assert!(store.prepare_restore(&reserved).await.is_err());
         std::fs::create_dir(path.join("nested")).unwrap();
         std::fs::write(path.join("nested/memory"), b"memory").unwrap();

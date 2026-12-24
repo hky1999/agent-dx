@@ -674,7 +674,8 @@ impl Controller {
         }
         for reference in services
             .store
-            .capture_references(&staged)?
+            .capture_references(&staged)
+            .await?
             .into_iter()
             .filter(|a| {
                 storage != adx_core::lifecycle::CheckpointStorage::Local || a.storage == "local"

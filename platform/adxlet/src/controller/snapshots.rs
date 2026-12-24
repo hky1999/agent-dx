@@ -172,7 +172,7 @@ impl Controller {
                 LifecycleKind::Snapshot,
             )
             .await?;
-        for reference in services.store.capture_references(&staged)? {
+        for reference in services.store.capture_references(&staged).await? {
             if !self.record.execution_artifacts.contains(&reference) {
                 self.record.execution_artifacts.push(reference);
             }
