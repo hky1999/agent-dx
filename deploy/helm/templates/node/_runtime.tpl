@@ -8,7 +8,7 @@
 {{- end -}}
 {{- if hasKey $n "storage_mounts" }}{{ $_ := set $node "storage_mounts" $n.storage_mounts }}{{ end -}}
 {{- if and (hasKey $n "checkpoint_storage") (dig "checkpoint_storage" "enabled" true $n) }}{{ $_ := set $node "checkpoint_storage" (omit $n.checkpoint_storage "enabled") }}{{ end -}}
-{{- range $key := list "checkpoint_runtime_binaries" "max_concurrent_checkpoints" "execd_cache_bytes" -}}
+{{- range $key := list "checkpoint_runtime_binaries" "max_concurrent_checkpoints" "max_concurrent_runsc_increments" "execd_cache_bytes" -}}
 {{- if hasKey $n $key }}{{ $_ := set $node $key (index $n $key) }}{{ end -}}
 {{- end -}}
 {{- if hasKey $n "egress" -}}

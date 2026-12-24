@@ -70,6 +70,8 @@ struct Config {
     #[serde(default = "default_max_concurrent_checkpoints")]
     max_concurrent_checkpoints: usize,
     #[serde(default)]
+    max_concurrent_runsc_increments: Option<usize>,
+    #[serde(default)]
     checkpoint_storage: Option<adxlet::checkpoint::StorageConfig>,
     #[serde(default)]
     degradation_journal: Option<PathBuf>,
@@ -558,6 +560,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.reconciliation_batch_size,
     )?
     .with_max_concurrent_checkpoints(config.max_concurrent_checkpoints)?
+    .with_runsc_incremental_limit(config.max_concurrent_runsc_increments)?
     .with_health_check(config.execd_health_failure_threshold)?;
     if let Some(control) = &egress_control {
         manager = manager.with_egress(control.clone())?;

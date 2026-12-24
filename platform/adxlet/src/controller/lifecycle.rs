@@ -521,13 +521,22 @@ impl Controller {
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<tokio::sync::OwnedSemaphorePermit> {
-        tokio::time::timeout_at(
-            deadline,
-            self.services.checkpoint_slots.clone().acquire_owned(),
-        )
-        .await
-        .map_err(|_| Error::Unavailable("timed out waiting for a checkpoint slot".into()))?
-        .map_err(|_| Error::Unavailable("checkpoint admission is closed".into()))
+        Self::acquire_checkpoint_slot(&self.services.checkpoint_slots, deadline).await
+    }
+
+    pub(super) async fn acquire_checkpoint_slot(
+        slots: &std::sync::Arc<tokio::sync::Semaphore>,
+        deadline: tokio::time::Instant,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(Error::Unavailable(
+                "timed out waiting for a checkpoint slot".into(),
+            ));
+        }
+        tokio::time::timeout_at(deadline, slots.clone().acquire_owned())
+            .await
+            .map_err(|_| Error::Unavailable("timed out waiting for a checkpoint slot".into()))?
+            .map_err(|_| Error::Unavailable("checkpoint admission is closed".into()))
     }
 
     async fn wait_upgrade_idle(

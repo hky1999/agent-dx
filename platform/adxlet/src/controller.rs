@@ -553,6 +553,7 @@ fn spawn_controller(
         next_run_timeout: None,
         capture_preparation: None,
         snapshot_publication: None,
+        managed_runsc_capture: false,
         intent_retry: None,
         recovery_files: None,
         execution_files: vec![],
@@ -1218,6 +1219,8 @@ struct Controller {
     stopped_runtime_ids: Vec<String>,
     capture_preparation: Option<(adx_core::CompletedOperation, std::path::PathBuf)>,
     snapshot_publication: Option<snapshots::SnapshotPublication>,
+    // Ephemeral scheduling hint only. No paths, generations or ownership decisions.
+    managed_runsc_capture: bool,
     create_deadline: Option<tokio::time::Instant>,
     auto_pause_guard: Option<AutoPauseGuard>,
     demand: Arc<std::sync::atomic::AtomicU64>,
@@ -2367,6 +2370,7 @@ impl Controller {
     }
 
     fn record_stopped_runtime(&mut self) {
+        self.managed_runsc_capture = false;
         if self
             .record
             .spec

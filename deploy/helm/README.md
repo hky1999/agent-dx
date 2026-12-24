@@ -134,6 +134,8 @@ time-based eviction. Disk pressure can still evict unreferenced entries.
 
 For Nodes that restore shared runsc checkpoints, set `node.checkpoint_runtime_binaries.runsc` to the absolute path of the runsc binary in the Node image. sandboxd runs that binary, and adxlet measures it alongside the configured EROFS payload to publish recovery compatibility information. If the path is omitted, sandboxd uses `/opt/adx/backend/runsc` and adxlet keeps its existing recovery defaults. Set `node.max_concurrent_checkpoints` to limit concurrent lifecycle checkpoints per Node. Preserve these settings and the compatible payload when upgrading Nodes with existing checkpoints.
 
+Set `node.max_concurrent_runsc_increments` to a positive integer to cap online runsc captures with a managed base. The effective limit cannot exceed `node.max_concurrent_checkpoints`. Omit it to share only the global limit.
+
 ## Egress access control
 
 The opt-in `node.egress` section configures Relay's Linux TPROXY listener

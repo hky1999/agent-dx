@@ -205,6 +205,10 @@
           "type": "integer",
           "minimum": 1
         },
+        "max_concurrent_runsc_increments": {
+          "type": "integer",
+          "minimum": 1
+        },
         "egress": {
           "type": "object"
         }

@@ -46,6 +46,7 @@ struct Backend {
     prepare_entered: tokio::sync::Notify,
     checkpoint_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     checkpoint_entered: tokio::sync::Notify,
+    managed_image: Mutex<bool>,
     checkpoint_delay: Mutex<Duration>,
     checkpoints_active: std::sync::atomic::AtomicUsize,
     checkpoints_peak: std::sync::atomic::AtomicUsize,
@@ -242,6 +243,10 @@ impl RuntimeDriver for Backend {
             return Err(Error::Unavailable("reply lost".into()));
         }
         std::fs::write(path.join("memory"), b"actual saved memory").unwrap();
+        if *self.managed_image.lock().unwrap() {
+            std::fs::create_dir(path.join("runsc")).unwrap();
+            std::fs::write(path.join("runsc/manifest.json"), b"{}").unwrap();
+        }
         if *self.journal_after_capture.lock().unwrap() {
             *self.unavailable_commit.lock().unwrap() = true;
         }
@@ -807,6 +812,95 @@ async fn pause_retries_transient_state_publication_without_recapturing() {
             .count(),
         2
     );
+}
+
+#[tokio::test]
+async fn only_managed_followups_wait_for_incremental_admission() {
+    use adxlet::checkpoint::SnapshotRequest;
+    let (_temp, backend, node, mut spec, assignment) = fixture();
+    let node = node
+        .with_max_concurrent_checkpoints(2)
+        .unwrap()
+        .with_runsc_incremental_limit(Some(1))
+        .unwrap();
+    node.update_capacity(
+        Resources {
+            cpu_millis: spec.resources.cpu_millis * 4,
+            memory_bytes: spec.resources.memory_bytes * 4,
+            disk_bytes: spec.resources.disk_bytes * 4,
+        },
+        Duration::from_secs(300),
+    )
+    .unwrap();
+    spec.runtime_class = "runsc".into();
+    let request = |id: &str, rev, timeout_seconds| SnapshotRequest {
+        kind: adx_core::snapshots::SnapshotKind::Regular,
+        operation_id: id.into(),
+        expected_revision: rev,
+        names: vec![],
+        timeout_seconds,
+    };
+    let mut instances = Vec::new();
+    for i in 0..4 {
+        let mut spec = spec.clone();
+        spec.id = format!("env-{i}");
+        let mut assignment = assignment.clone();
+        assignment.environment_id = spec.id.clone();
+        let handle = node.environment(spec, assignment).unwrap();
+        let mut rev = handle.create().await.unwrap().record.revision;
+        if i < 3 {
+            *backend.managed_image.lock().unwrap() = i < 2;
+            rev = handle
+                .snapshot(request(&format!("base-{i}"), rev, 60))
+                .await
+                .unwrap()
+                .environment
+                .record
+                .revision;
+            backend.prepare_entered.notified().await;
+        }
+        instances.push((handle, rev));
+    }
+    let [(first, a), (second, b), (full, c), (fresh, d)] = instances.as_slice() else {
+        panic!("expected four instances");
+    };
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *backend.prepare_gate.lock().unwrap() = Some(gate.clone());
+    let entered = backend.prepare_entered.notified();
+    let busy = first.clone();
+    let req = request("holding", *a, 60);
+    let task = tokio::spawn(async move { busy.snapshot(req).await });
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .unwrap();
+    backend.prepare_gate.lock().unwrap().take();
+    let blocked = request("queued", *b, 1);
+    let result = second.snapshot(blocked.clone()).await;
+    assert!(matches!(result, Err(Error::Unavailable(ref msg)) if msg.contains("checkpoint slot")));
+    assert_eq!(second.sync().await.unwrap().record.revision, *b);
+    assert!(!backend
+        .prepare_ids
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|id| id == "queued"));
+    // Both a repeated full capture and a fresh G0 can use the spare global slot.
+    full.snapshot(request("full", *c, 3)).await.unwrap();
+    fresh.snapshot(request("fresh", *d, 3)).await.unwrap();
+    gate.notify_one();
+    task.await.unwrap().unwrap();
+    second.snapshot(blocked).await.unwrap();
+}
+
+#[test]
+fn invalid_runsc_incremental_limit_is_rejected() {
+    for limit in [0, usize::MAX] {
+        let (_temp, _, node, _, _) = fixture();
+        assert!(matches!(
+            node.with_runsc_incremental_limit(Some(limit)),
+            Err(Error::Invalid(_))
+        ));
+    }
 }
 
 #[tokio::test]

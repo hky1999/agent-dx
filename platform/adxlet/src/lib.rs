@@ -656,6 +656,7 @@ pub(crate) struct Services {
     operation_timeout: Duration,
     checkpoint: Option<Arc<checkpoint::CheckpointServices>>,
     checkpoint_slots: Arc<tokio::sync::Semaphore>,
+    runsc_incremental_slots: Option<Arc<tokio::sync::Semaphore>>,
     snapshots: Option<Arc<dyn checkpoint::SnapshotCatalog>>,
     metrics: metrics::Metrics,
     health_failure_threshold: Option<u32>,
@@ -903,6 +904,7 @@ impl Adxlet {
                 local_change_requested: local_change_requested.clone(),
                 operation_timeout: Duration::from_secs(30),
                 checkpoint: None,
+                runsc_incremental_slots: None,
                 checkpoint_slots: Arc::new(tokio::sync::Semaphore::new(
                     DEFAULT_MAX_CONCURRENT_CHECKPOINTS,
                 )),
@@ -1026,6 +1028,20 @@ impl Adxlet {
         Arc::get_mut(&mut self.services)
             .ok_or(Error::Conflict)?
             .snapshots = Some(catalog);
+        Ok(self)
+    }
+
+    /// Optionally cap online runsc captures that already have a managed image.
+    /// The node-wide checkpoint limit still applies. Reject invalid semaphore sizes.
+    pub fn with_runsc_incremental_limit(mut self, limit: Option<usize>) -> Result<Self> {
+        if limit.is_some_and(|n| !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&n)) {
+            return Err(Error::Invalid(
+                "max_concurrent_runsc_increments is out of range".into(),
+            ));
+        }
+        Arc::get_mut(&mut self.services)
+            .ok_or(Error::Conflict)?
+            .runsc_incremental_slots = limit.map(|n| Arc::new(tokio::sync::Semaphore::new(n)));
         Ok(self)
     }
 

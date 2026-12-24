@@ -34,6 +34,15 @@ pub(super) struct SnapshotPublication {
     stage: PublicationStage,
 }
 
+// Only a scheduling hint. Uncertain layout gets the tighter budget without
+// bypassing any later runtime or storage validation.
+async fn managed_image(path: &std::path::Path, deadline: Instant) -> bool {
+    !matches!(
+        tokio::time::timeout_at(deadline, tokio::fs::try_exists(path.join("runsc"))).await,
+        Ok(Ok(false))
+    )
+}
+
 fn publication_jitter_ms(environment_id: &str, generation: u64) -> u64 {
     let mut hasher = DefaultHasher::new();
     environment_id.hash(&mut hasher);
@@ -42,6 +51,32 @@ fn publication_jitter_ms(environment_id: &str, generation: u64) -> u64 {
 }
 
 impl Controller {
+    // A restore (including owner recovery) can precede this actor's first capture.
+    // Check the retained input only on admission, never on the restore fast path.
+    async fn incremental_admission(
+        &self,
+        deadline: Instant,
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        let Some(slots) = &self.services.runsc_incremental_slots else {
+            return Ok(None);
+        };
+        if !self.managed_runsc_capture {
+            let Some(input) = self
+                .recovery_files
+                .as_ref()
+                .or_else(|| self.execution_files.first())
+            else {
+                return Ok(None);
+            };
+            if !managed_image(&input.files, deadline).await {
+                return Ok(None);
+            }
+        }
+        Self::acquire_checkpoint_slot(slots, deadline)
+            .await
+            .map(Some)
+    }
+
     async fn publish_snapshot_state(&mut self, deadline: Instant) -> Result<OperationResult> {
         let mut delay_ms = 10_u64;
         let jitter_ms =
@@ -159,7 +194,10 @@ impl Controller {
         // Bound runsc capture on the node's existing checkpoint budget.
         // Wait before reserving artifacts or asking the workload to prepare.
         let slot = if self.record.spec.runtime_class == "runsc" {
-            Some(self.checkpoint_admission(deadline).await?)
+            // Acquire the narrower budget first. Queued increments must not
+            // consume a global slot needed by a full snapshot or a Pause.
+            let incremental = self.incremental_admission(deadline).await?;
+            Some((incremental, self.checkpoint_admission(deadline).await?))
         } else {
             None
         };
@@ -329,6 +367,16 @@ impl Controller {
                         .prepare_restore(&pending.snapshot.artifact)
                         .await
                         .map_err(|error| step_error("prepare-artifact-hold", error))?;
+                    // Shared images have a verified receipt. Local runsc pins
+                    // its own base and releases the published directory, so keep
+                    // only the image layout hint for this live execution.
+                    if self.services.runsc_incremental_slots.is_some()
+                        && self.record.spec.runtime_class == "runsc"
+                        && !self.managed_runsc_capture
+                    {
+                        self.managed_runsc_capture = matches!(inputs, CaptureInputs::Shared { .. })
+                            || managed_image(&access, deadline).await;
+                    }
                     self.hold_artifact(pending.snapshot.artifact.clone(), access);
                     self.rotate_inputs(&inputs);
                     self.record.revision =
