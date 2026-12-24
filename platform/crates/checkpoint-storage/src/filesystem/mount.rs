@@ -58,6 +58,12 @@ fn identify(info: &str, path: &Path) -> Result<Identity> {
     let path = encoded(path);
     let mut found = None;
     for line in info.lines() {
+        // Most entries describe unrelated per-sandbox mounts. Avoid allocating
+        // fields for those rows, but still check the exact escaped mountpoint
+        // and scan the entire table for overlays on every verification.
+        if !line.contains(path.as_str()) {
+            continue;
+        }
         let Some((left, right)) = line.split_once(" - ") else {
             continue;
         };
@@ -134,6 +140,18 @@ mod tests {
         ] {
             assert!(guard.verify_info(&changed).is_err());
         }
+    }
+
+    #[test]
+    fn mount_lookup_ignores_partial_matches_but_checks_later_overlays() {
+        let path = Path::new("/mnt/shared");
+        let mut info = String::from("1 0 8:1 / /mnt/shared-extra rw - ext4 /dev/vda rw\n");
+        info.push_str("2 0 8:1 / /tmp rw - ext4 /mnt/shared rw\n");
+        info.push_str("3 0 0:43 / /mnt/shared rw shared:4 - fuse.juicefs JuiceFS:test rw\n");
+        info.push_str("4 0 8:2 / /unrelated rw - ext4 /dev/vdb rw\n");
+        assert_eq!(identify(&info, path).unwrap().id, 3);
+        info.push_str("5 0 8:3 / /mnt/shared rw - ext4 /dev/vdc rw\n");
+        assert!(identify(&info, path).is_err());
     }
 
     #[test]
