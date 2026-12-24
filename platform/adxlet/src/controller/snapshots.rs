@@ -155,6 +155,14 @@ impl Controller {
         )
         .await
         .map_err(|_| Error::Unavailable("snapshot timed out preparing Execd".into()))??;
+        // The common deployment check may wake an entire fan-out at once.
+        // Bound runsc capture on the node's existing checkpoint budget.
+        // Wait before reserving artifacts or asking the workload to prepare.
+        let slot = if self.record.spec.runtime_class == "runsc" {
+            Some(self.checkpoint_admission(deadline).await?)
+        } else {
+            None
+        };
         // Capture directly for the reusable Snapshot. It never owns an anonymous restore point.
         let staged = self
             .capture_directory(
@@ -236,6 +244,9 @@ impl Controller {
             self.capture_preparation = None;
             return Err(error);
         }
+        // The source is running again. Publication and receipt retries must
+        // not hold a capture slot.
+        drop(slot);
         // Reading the runtime receipt is fallible. Retain the captured slot
         // first so a transient read error can never trigger another capture.
         self.snapshot_publication = Some(SnapshotPublication {

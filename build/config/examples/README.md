@@ -204,7 +204,7 @@ See [label rules and Job queries](../../../docs/testing/observability-capacity.m
 
 Coordinator examples enable `autoscaling_listen: 127.0.0.1:19092` for direct HTTP queue, node admission and node Environment queries. This endpoint has no authentication or authorization checks. See [Coordinator autoscaling HTTP](../../../docs/deployment/coordinator-autoscaling.md) for request and shutdown semantics.
 
-The optional adxlet setting `max_concurrent_checkpoints` limits simultaneous lifecycle Pause captures per `adxlet` and defaults to 100. Deployments with large snapshots or slower local storage can set a lower per-`adxlet` value. A request whose checkpoint budget expires while waiting for a slot returns unavailable before workload preparation or route retirement.
+The optional adxlet setting `max_concurrent_checkpoints` limits simultaneous lifecycle Pause and reusable runsc Snapshot captures per `adxlet` and defaults to 100. A runsc Snapshot releases its slot when the workload resumes. Publishing the captured artifact and retrying publication use no slot. Deployments with large snapshots or slower local storage can set a lower per-`adxlet` value. A request whose checkpoint budget expires while waiting for a slot returns unavailable before workload preparation or route retirement.
 
 For S3-compatible, AFS, or JuiceFS checkpoint storage, replace `checkpoint_dir` with the `checkpoint_storage` object in the [checkpoint storage example](../../../docs/testing/snapshot-storage.md). Its optional `cache_max_entries` and `cache_budget_bytes` default to 500 and 53,687,091,200 (50 GiB). They bound reusable local copies; restore downloads and runtime-owned files can exceed those cache limits and still require real free disk space.
 

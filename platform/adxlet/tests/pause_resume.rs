@@ -855,6 +855,15 @@ async fn six_environments_share_two_checkpoint_slots() {
 
 #[tokio::test]
 async fn a_queued_pause_can_expire_before_prepare_or_route_retirement() {
+    queued_capture_expires(false).await;
+}
+
+#[tokio::test]
+async fn queued_runsc_snapshot_expires_before_reservation_or_prepare() {
+    queued_capture_expires(true).await;
+}
+
+async fn queued_capture_expires(snapshot: bool) {
     let (_temp, backend, node, spec, assignment) = fixture();
     let node = node.with_max_concurrent_checkpoints(1).unwrap();
     node.update_capacity(
@@ -870,6 +879,9 @@ async fn a_queued_pause_can_expire_before_prepare_or_route_retirement() {
     let first_created = first.create().await.unwrap();
     let mut other_spec = spec;
     other_spec.id = "queued".into();
+    if snapshot {
+        other_spec.runtime_class = "runsc".into();
+    }
     let mut other_assignment = assignment;
     other_assignment.environment_id = other_spec.id.clone();
     let other = node.environment(other_spec, other_assignment).unwrap();
@@ -883,8 +895,31 @@ async fn a_queued_pause_can_expire_before_prepare_or_route_retirement() {
     let mut request = pause(other_created.record.revision);
     request.operation_id = "pause-queued".into();
     request.timeout_seconds = 1;
-    let result = tokio::time::timeout(Duration::from_secs(2), other.pause(request)).await;
-    assert!(matches!(result, Ok(Err(Error::Unavailable(_)))));
+    let result = tokio::time::timeout(Duration::from_secs(2), async {
+        if snapshot {
+            other
+                .snapshot(adxlet::checkpoint::SnapshotRequest {
+                    kind: adx_core::snapshots::SnapshotKind::Regular,
+                    operation_id: "snapshot-queued".into(),
+                    expected_revision: other_created.record.revision,
+                    names: vec!["queued".into()],
+                    timeout_seconds: 1,
+                })
+                .await
+                .map(drop)
+        } else {
+            other.pause(request).await.map(drop)
+        }
+    })
+    .await;
+    assert!(
+        matches!(result, Ok(Err(Error::Unavailable(message))) if message.contains("checkpoint slot"))
+    );
+    if snapshot {
+        let record = other.sync().await.unwrap().record;
+        assert!(record.execution_artifacts.is_empty());
+        assert_eq!(record.revision, other_created.record.revision);
+    }
     assert_eq!(
         other.sync().await.unwrap().record.state,
         EnvironmentState::Running
