@@ -658,10 +658,14 @@ impl Session {
 }
 
 #[cfg(test)]
-async fn publish_reader_input(session: &Session, scope: &str) -> adx_core::CheckpointArtifact {
+async fn publish_reader_input(
+    session: &Session,
+    scope: &str,
+    runtime: &str,
+) -> adx_core::CheckpointArtifact {
     let template = serde_json::from_value(serde_json::json!({
         "id": "source", "tenant_id": "tenant", "image": "image",
-        "runtime_class": "runsc", "priority": 0,
+        "runtime_class": runtime, "priority": 0,
         "resources": {"cpu_millis": 100, "memory_bytes": 128, "disk_bytes": 0}
     }))
     .unwrap();
@@ -688,10 +692,22 @@ async fn publish_reader_input(session: &Session, scope: &str) -> adx_core::Check
 #[tokio::test]
 #[ignore = "requires isolated real Redis"]
 async fn deletion_observes_the_restore_joining_before_it() {
+    deletion_with_reader("runsc").await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires isolated real Redis"]
+async fn firecracker_deletion_observes_the_restore_joining_before_it() {
+    deletion_with_reader("firecracker").await;
+}
+
+#[cfg(test)]
+async fn deletion_with_reader(runtime: &str) {
     let rig = transport_test_redis::Redis::new().await;
     let session = rig.store().await.begin(1).await.unwrap();
     session.refresh_inspection_inventory().await.unwrap();
-    publish_reader_input(&session, "fs:a6718340-43ac-421e-94a3-1753df70835f").await;
+    publish_reader_input(&session, "fs:a6718340-43ac-421e-94a3-1753df70835f", runtime).await;
     let updating = session.inspection.snapshot_owners("input").await;
     let mut deletion = Box::pin(session.begin_snapshot_delete("input"));
     assert!(futures_util::poll!(tokio::task::unconstrained(deletion.as_mut())).is_pending());
@@ -725,7 +741,7 @@ async fn retired_reader_waits_for_artifact_inspection() {
     let rig = transport_test_redis::Redis::new().await;
     let session = rig.store().await.begin(1).await.unwrap();
     session.refresh_inspection_inventory().await.unwrap();
-    let artifact = publish_reader_input(&session, "").await;
+    let artifact = publish_reader_input(&session, "", "runsc").await;
     let owner = Reference::Restore {
         environment_id: "reader".into(),
     };

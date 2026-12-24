@@ -325,12 +325,15 @@ impl Snapshot {
             self.state = SnapshotState::Deleting;
         }
     }
-    /// Distributed runsc artifacts remain in the durable inventory after
+    /// Distributed runsc and Firecracker artifacts remain in the inventory after
     /// withdrawal. Restore owners and execution holds fence physical GC.
     /// Template bindings keep their existing explicit retirement contract.
     pub fn can_defer_reclamation(&self) -> bool {
         self.kind == SnapshotKind::Regular
-            && self.template.runtime_class == "runsc"
+            && matches!(
+                self.template.runtime_class.as_str(),
+                "runsc" | "firecracker"
+            )
             && self.artifact.storage != "local"
             && self.artifact.scope.starts_with("fs:")
             && self
@@ -448,10 +451,21 @@ mod tests {
 
     #[test]
     fn shared_runsc_delete_keeps_existing_restores_until_release() {
+        shared_reader_deletion("runsc");
+    }
+
+    #[test]
+    fn shared_firecracker_delete_keeps_existing_restores_until_release() {
+        shared_reader_deletion("firecracker");
+    }
+
+    fn shared_reader_deletion(runtime: &str) {
+        let mut source = spec(false);
+        source.runtime_class = runtime.into();
         let mut snapshot = Snapshot::new(
             "snapshot".into(),
             vec![],
-            spec(false),
+            source,
             "node".into(),
             "source-1".into(),
             CheckpointArtifact {
@@ -466,6 +480,15 @@ mod tests {
             environment_id: "child".into(),
         };
         snapshot.acquire("tenant", child.clone()).unwrap();
+        let mut other = snapshot.clone();
+        other.template.runtime_class = "firecracker-pvm".into();
+        assert!(!other.can_defer_reclamation());
+        let mut golden = snapshot.clone();
+        golden.kind = SnapshotKind::Golden;
+        assert!(!golden.can_defer_reclamation());
+        let mut object = snapshot.clone();
+        object.artifact.scope = "s3:other".into();
+        assert!(!object.can_defer_reclamation());
         let mut local = snapshot.clone();
         local.artifact.storage = "local".into();
         assert!(matches!(

@@ -194,7 +194,7 @@ local-only 沿用异步写回语义，不强制 fsync，也不承诺主机断电
 API Server 即使配置 `local_first`，带 `snapshotId` 的创建也直接进入 Coordinator，
 避免任意入口节点绕过偏好。SDK 调用保持 `Environment.create(snapshot_id, ...)`。
 
-分布式文件系统上的普通 runsc Snapshot 支持逻辑删除。删除请求通过 Redis CAS 关闭新引用，
+分布式文件系统上的普通 runsc 和 Firecracker Snapshot 支持逻辑删除。删除请求通过 Redis CAS 关闭新引用，
 已获取恢复引用的执行仍可重试。名称可重新使用，底层 UUID 不重复使用。Coordinator 在
 所有恢复、执行与失联节点的保护引用释放后才能回收。Golden 和模板绑定沿用原有规则。
 
@@ -205,6 +205,14 @@ adxlet 在捕获前持久化预留引用，并随请求声明 `x-checkpoint-rete
 成功后核对 `runsc/reference.json` 中的存储范围、当前目录、原始输入和前一代。
 保留仍需按需读取的原始输入，确认新一代后才替换旧基线。停止式重试沿用原目录和期限。
 不确定的捕获保持受保护，不能按超时直接删除。升级前排空实验版捕获和运行实例。
+
+Firecracker 使用相同的执行引用。adxlet 在恢复前保护原始制品，并在恢复和保存 RPC 中
+声明 `x-checkpoint-retention: execution-v1`。保存请求把 `snapshot_type` 留空，
+由 sandboxd 按运行时配置选择捕获方式。硬件 KVM 配合支持分层磁盘的 sandboxd 时，
+在 Firecracker 配置中设置同一对根目录，并把发布暂存目录放在写挂载的存储前缀之外。
+原始内存和磁盘保持只读，私写位于本机。Firecracker 不使用 runsc 的引用文件。
+兼容不同磁盘配置时，仍保守保留在线捕获的制品至执行退出。逻辑删除不承诺立即释放空间。
+本地制品、对象存储和 firecracker-pvm 沿用原有删除规则。
 
 其他 Snapshot 使用中删除立即返回 HTTP 409。
 
