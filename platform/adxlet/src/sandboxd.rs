@@ -87,6 +87,7 @@ type Cell = Arc<tokio::sync::Mutex<StartState>>;
 
 #[derive(Clone)]
 pub struct Sandboxd {
+    current_execd: Arc<recovery::CurrentExecd>,
     history: Option<Arc<crate::execd_history::History>>,
     client: SandboxServiceClient<Channel>,
     config: Config,
@@ -349,6 +350,7 @@ impl Sandboxd {
         Ok(Self {
             client: SandboxServiceClient::new(channel),
             history,
+            current_execd: Arc::default(),
             config,
             rootfs_identity,
             recovery_profiles,
@@ -1836,6 +1838,15 @@ impl RuntimeDriver for Sandboxd {
         if let Some(bootstrap) = bind {
             let digest = match tree {
                 Some(proof) => proof.recheck(bootstrap)?,
+                None if spec.runtime_class == "runsc"
+                    && self
+                        .config
+                        .runtime_profile
+                        .as_ref()
+                        .is_some_and(|p| p.bootstrap == *bootstrap) =>
+                {
+                    self.current_execd.verify(bootstrap)?
+                }
                 None => recovery::verify_execd(bootstrap)?,
             };
             profile.insert(RECOVERY_EXECD_BIND.into(), bootstrap.root.clone());

@@ -12,6 +12,7 @@ use std::{
     collections::BTreeMap,
     io::Read,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
 pub(super) fn profiles(
@@ -68,6 +69,35 @@ pub(super) fn verify_envd(profile: &RuntimeProfile) -> Result<()> {
         return Err(Error::Invalid("envd digest mismatch".into()));
     }
     Ok(())
+}
+
+type Measurement = OnceLock<Result<VerifiedTree>>;
+
+/// One immutable bootstrap per driver. Only overlap during the blocking
+/// measurement is shared. No successful or failed proof survives a batch.
+#[derive(Default)]
+pub(super) struct CurrentExecd(Mutex<Weak<Measurement>>);
+
+impl CurrentExecd {
+    fn measurement(&self) -> Result<Arc<Measurement>> {
+        let mut active = self.0.lock().map_err(super::unavailable)?;
+        if let Some(read) = active.upgrade().filter(|r| r.get().is_none()) {
+            return Ok(read);
+        }
+        let read = Arc::new(OnceLock::new());
+        *active = Arc::downgrade(&read);
+        Ok(read)
+    }
+
+    pub(super) fn verify(&self, bootstrap: &Bootstrap) -> Result<String> {
+        // Run off the async executor. Each participant checks the path,
+        // owner, permissions and ELF identity after the common digest.
+        self.measurement()?
+            .get_or_init(|| measure_execd(bootstrap))
+            .as_ref()
+            .map_err(Clone::clone)?
+            .recheck(bootstrap)
+    }
 }
 
 /// Called at node preparation and at capture/restore, never on ordinary Create.
@@ -161,6 +191,23 @@ fn measure_binary(path: &Path, arch: &str) -> Result<(String, std::fs::Metadata)
 mod tests {
     use super::*;
 
+    #[test]
+    fn local_execd_measurement_only_coalesces_inflight_work() {
+        // Two callers arrive before a read completes. A late caller must
+        // start another read, even when both previous callers are still live.
+        let current = CurrentExecd::default();
+        let first = current.measurement().unwrap();
+        let concurrent = current.measurement().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &concurrent));
+        let file = tempfile::tempfile().unwrap();
+        let measured = VerifiedTree::new("a".repeat(64), &file.metadata().unwrap());
+        assert!(first.set(Ok(measured)).is_ok());
+        let next = current.measurement().unwrap();
+        assert!(next.get().is_none());
+        assert!(next.set(Err(Error::Conflict)).is_ok());
+        assert!(current.measurement().unwrap().get().is_none());
+    }
+
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -214,6 +261,7 @@ mod tests {
             ]
         );
         let driver = Sandboxd {
+            current_execd: Default::default(),
             history: None,
             client: super::super::proto::sandbox_service_client::SandboxServiceClient::new(
                 tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy(),

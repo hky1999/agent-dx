@@ -3049,6 +3049,19 @@ async fn execd_bind_create_restore_and_session_measurements() {
     fs::write(tree.join("extra"), b"").unwrap();
     assert!(adapter.recovery_profile(&environment, None).is_err());
     fs::remove_file(tree.join("extra")).unwrap();
+    // Completed measurements cannot mask tampering or poison later retries.
+    let mut edited = elf.clone();
+    *edited.last_mut().unwrap() ^= 1;
+    fs::write(&binary, edited).unwrap();
+    assert!(adapter.recovery_profile(&environment, None).is_err());
+    fs::write(&binary, &elf).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(adapter.recovery_profile(&environment, None).is_err());
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o555)).unwrap();
+    assert_eq!(
+        adapter.recovery_profile(&environment, None).unwrap(),
+        profile
+    );
     fs::write(&binary, [&elf[..], b"drift"].concat()).unwrap();
     assert!(adapter.recovery_profile(&environment, None).is_err());
     fs::remove_file(&binary).unwrap();
