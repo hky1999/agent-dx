@@ -564,6 +564,12 @@ impl Sandboxd {
                 .ok_or_else(|| Error::Invalid("checkpoint path is not UTF-8".into()))?
                 .into(),
         });
+        // The execution hold is installed before dispatch and outlives
+        // lazy readers. A retained-input runtime can skip filesystem pins.
+        request.metadata_mut().insert(
+            "x-checkpoint-retention",
+            tonic::metadata::MetadataValue::from_static("execution-v1"),
+        );
         Ok(request)
     }
     async fn execute_start(
@@ -2167,7 +2173,9 @@ impl Sandboxd {
                 .map_err(|_| Error::Invalid("checkpoint timeout overflow".into()))?,
             compress: false,
             leave_running,
-            snapshot_type: "Full".into(),
+            // Empty delegates the capture strategy to the runtime's configured
+            // mode. The resulting artifact must still be independently usable.
+            snapshot_type: String::new(),
         };
         let deadline = tokio::time::Instant::now() + duration;
         let request = move |remaining: Duration| {

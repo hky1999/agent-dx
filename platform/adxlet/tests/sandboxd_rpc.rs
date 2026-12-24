@@ -96,6 +96,17 @@ impl sandbox_service_server::SandboxService for Server {
         &self,
         request: Request<StartRequest>,
     ) -> Result<Response<StartResponse>, Status> {
+        assert_eq!(
+            request
+                .metadata()
+                .get("x-checkpoint-retention")
+                .map(|value| value.to_str().unwrap()),
+            request
+                .get_ref()
+                .checkpoint_info
+                .as_ref()
+                .map(|_| "execution-v1"),
+        );
         let request = request.into_inner();
         if self.advertise_pending {
             *self.pending.lock().unwrap() = true;
@@ -256,7 +267,7 @@ impl sandbox_service_server::SandboxService for Server {
             ));
         }
         assert!(r.timeout_seconds > 0 && r.timeout_seconds <= 60);
-        assert_eq!(r.snapshot_type, "Full");
+        assert!(r.snapshot_type.is_empty());
         std::fs::write(
             std::path::Path::new(&r.checkpoint_dir).join("memory"),
             b"state",
