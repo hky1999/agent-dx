@@ -156,6 +156,9 @@ impl Controller {
         )
         .await
         .map_err(|_| Error::Unavailable("snapshot timed out preparing Execd".into()))??;
+        // Join the node's capture budget before reserving storage or
+        // quiescing the workload. Publication retries never need this slot.
+        let permit = self.checkpoint_admission(deadline).await?;
         // Capture directly for the reusable Snapshot. It never owns an anonymous restore point.
         let staged = self
             .capture_directory(
@@ -217,6 +220,7 @@ impl Controller {
                 "snapshot timed out during {phase}"
             )))
         });
+        drop(permit);
         if let Err(error) = captured {
             adx_observability::warn!(
                 environment_id = %self.record.spec.id,

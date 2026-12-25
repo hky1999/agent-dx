@@ -915,6 +915,17 @@ async fn six_environments_share_two_checkpoint_slots() {
 
 #[tokio::test]
 async fn a_queued_pause_can_expire_before_prepare_or_route_retirement() {
+    queued_capture_times_out(false).await;
+}
+
+#[tokio::test]
+async fn queued_snapshot_expires_before_prepare_and_can_retry_after_pause() {
+    queued_capture_times_out(true).await;
+}
+
+async fn queued_capture_times_out(snapshot: bool) {
+    use adxlet::checkpoint::SnapshotRequest;
+
     let (_temp, backend, node, spec, assignment) = fixture();
     let node = node.with_max_concurrent_checkpoints(1).unwrap();
     node.update_capacity(
@@ -937,23 +948,56 @@ async fn a_queued_pause_can_expire_before_prepare_or_route_retirement() {
 
     let release = Arc::new(tokio::sync::Notify::new());
     *backend.checkpoint_gate.lock().unwrap() = Some(release.clone());
+    let entered = backend.checkpoint_entered.notified();
     let first_pause =
         tokio::spawn(async move { first.pause(pause(first_created.record.revision)).await });
-    backend.checkpoint_entered.notified().await;
-    let mut request = pause(other_created.record.revision);
-    request.operation_id = "pause-queued".into();
-    request.timeout_seconds = 1;
-    let result = tokio::time::timeout(Duration::from_secs(2), other.pause(request)).await;
-    assert!(matches!(result, Ok(Err(Error::Unavailable(_)))));
-    assert_eq!(
-        other.sync().await.unwrap().record.state,
-        EnvironmentState::Running
-    );
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .unwrap();
+    let revision = other_created.record.revision;
+    let capture = SnapshotRequest {
+        kind: adx_core::snapshots::SnapshotKind::Regular,
+        operation_id: "snapshot-queued".into(),
+        expected_revision: revision,
+        names: vec![],
+        timeout_seconds: 1,
+    };
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        if snapshot {
+            other.snapshot(capture.clone()).await.map(drop)
+        } else {
+            let mut request = pause(revision);
+            request.operation_id = "pause-queued".into();
+            request.timeout_seconds = 1;
+            other.pause(request).await.map(drop)
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(Error::Unavailable(msg)) if msg.contains("checkpoint slot")));
+    let record = other.sync().await.unwrap().record;
+    assert_eq!(record.state, EnvironmentState::Running);
+    assert_eq!(record.revision, revision);
+    assert!(record.execution_artifacts.is_empty());
     let events = backend.events.lock().unwrap().clone();
     assert_eq!(events.iter().filter(|event| *event == "retire").count(), 1);
     assert_eq!(*backend.prepare_ids.lock().unwrap(), vec!["pause-a"]);
     release.notify_one();
     first_pause.await.unwrap().unwrap();
+    if snapshot {
+        let saved = other.snapshot(capture).await.unwrap();
+        assert_eq!(saved.environment.record.state, EnvironmentState::Running);
+        assert_eq!(
+            backend
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.as_str() == "checkpoint-running")
+                .count(),
+            1
+        );
+    }
 }
 
 #[tokio::test]

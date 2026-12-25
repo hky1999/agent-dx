@@ -522,7 +522,7 @@ impl Controller {
         Ok(tokio::time::Instant::now() + Duration::from_secs(timeout_seconds + grace_seconds))
     }
 
-    async fn checkpoint_admission(
+    pub(super) async fn checkpoint_admission(
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<tokio::sync::OwnedSemaphorePermit> {
@@ -531,7 +531,7 @@ impl Controller {
             self.services.checkpoint_slots.clone().acquire_owned(),
         )
         .await
-        .map_err(|_| Error::Unavailable("pause timed out waiting for a checkpoint slot".into()))?
+        .map_err(|_| Error::Unavailable("timed out waiting for a checkpoint slot".into()))?
         .map_err(|_| Error::Unavailable("checkpoint admission is closed".into()))
     }
 
