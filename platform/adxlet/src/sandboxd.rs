@@ -88,6 +88,8 @@ type Cell = Arc<tokio::sync::Mutex<StartState>>;
 #[derive(Clone)]
 pub struct Sandboxd {
     history: Option<Arc<crate::execd_history::History>>,
+    // With history disabled only the current deployment can be bound.
+    local_execd: Option<crate::execd_history::VerifiedTree>,
     client: SandboxServiceClient<Channel>,
     config: Config,
     rootfs_identity: Option<crate::RuntimeRootfsIdentity>,
@@ -319,19 +321,26 @@ impl Sandboxd {
         }
         // Deployment rootfs files must remain immutable for the process lifetime.
         // Hash bytes once off the async executor; a changed image requires a new session.
-        let (config, rootfs_identity, recovery_profiles, history) =
+        let (config, rootfs_identity, recovery_profiles, history, local_execd) =
             tokio::task::spawn_blocking(move || {
                 let profile = config.runtime_profile.as_ref();
                 let identity = rootfs_identity(profile)?;
+                let mut local_execd = None;
                 let history = if let Some(p) = profile.filter(|p| p.bootstrap.r#type == "bind") {
-                    recovery::verify_execd(&p.bootstrap)?;
                     recovery::bind_digest(&p.bootstrap, "init", "adx-init")?;
-                    crate::execd_history::History::open(&p.bootstrap, config.execd_cache_bytes)?
+                    let history = crate::execd_history::History::open(
+                        &p.bootstrap,
+                        config.execd_cache_bytes,
+                    )?;
+                    if history.is_none() {
+                        local_execd = Some(recovery::measure_execd(&p.bootstrap)?);
+                    }
+                    history
                 } else {
                     None
                 };
                 let profiles = recovery::profiles(identity.as_ref(), &config)?;
-                Ok::<_, Error>((config, identity, profiles, history))
+                Ok::<_, Error>((config, identity, profiles, history, local_execd))
             })
             .await
             .map_err(unavailable)??;
@@ -349,6 +358,7 @@ impl Sandboxd {
         Ok(Self {
             client: SandboxServiceClient::new(channel),
             history,
+            local_execd,
             config,
             rootfs_identity,
             recovery_profiles,
@@ -1827,9 +1837,15 @@ impl RuntimeDriver for Sandboxd {
             profile.insert(key, digest);
         }
         if let Some(bootstrap) = bind {
-            let digest = match tree {
+            let digest = match tree.or(self.local_execd.as_ref()) {
                 Some(proof) => proof.recheck(bootstrap)?,
-                None => recovery::verify_execd(bootstrap)?,
+                None => {
+                    self.history
+                        .as_ref()
+                        .ok_or(Error::Conflict)?
+                        .verified_local(bootstrap)?
+                        .digest
+                }
             };
             profile.insert(RECOVERY_EXECD_BIND.into(), bootstrap.root.clone());
             profile.insert(RECOVERY_EXECD_SHA256.into(), digest);

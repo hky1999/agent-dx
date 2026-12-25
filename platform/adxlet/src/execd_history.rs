@@ -22,11 +22,20 @@ use tokio::sync::{futures::OwnedNotified, Notify, Semaphore};
 pub(crate) type Pin = Arc<tokio::sync::Mutex<()>>;
 const ELF: &str = "usr/local/bin/adx-execd";
 
-/// Identity of the ELF verified for this capture or restore.
+/// Session-local proof for one deployment or resident historical tree.
 #[derive(Clone)]
 pub struct VerifiedTree {
     pub(crate) digest: String,
-    identity: (u64, u64, i64, i64),
+    identity: FileIdentity,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
 }
 
 impl VerifiedTree {
@@ -37,6 +46,13 @@ impl VerifiedTree {
         }
     }
 
+    pub(crate) fn check_file(&self, file: &fs::Metadata) -> Result<()> {
+        if file_id(file) != self.identity {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     pub(crate) async fn recheck_restart(&self, bind: &Bootstrap) -> Result<()> {
         let (tree, bind) = (self.clone(), bind.clone());
         blocking(move || tree.recheck(&bind).map(drop)).await
@@ -44,9 +60,10 @@ impl VerifiedTree {
 
     pub(crate) fn recheck(&self, bind: &Bootstrap) -> Result<String> {
         let (_, info) = recovery::execd_file(bind)?;
-        if Some(self.digest.as_str()) != bind.execd_digest() || file_id(&info) != self.identity {
+        if Some(self.digest.as_str()) != bind.execd_digest() {
             return Err(invalid());
         }
+        self.check_file(&info)?;
         Ok(self.digest.clone())
     }
 }
@@ -74,13 +91,15 @@ fn pause(hook: &Pause) {
 
 pub struct History {
     pub(crate) root: PathBuf,
-    current: String,
+    current: VerifiedTree,
     cache_bytes: u64,
     flights: Flights,
     slots: Arc<Semaphore>,
     maintenance: Mutex<()>,
     #[cfg(test)]
     operations: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    remeasurements: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     before_retire: Pause,
     #[cfg(test)]
@@ -101,6 +120,7 @@ enum Retention {
 #[derive(Default)]
 struct Entry {
     resident: Resident<tokio::sync::Mutex<()>>,
+    verified: Option<VerifiedTree>,
     retention: Retention,
     evicting: Option<Arc<Notify>>,
     last_use: Option<Instant>,
@@ -124,6 +144,7 @@ fn quarantine(root: &Path, cache: &Cache, victim: &str) -> Result<Option<PathBuf
     }
     let path = moved?;
     entry.resident.bytes = 0;
+    entry.verified = None;
     // A pin acquired during rename must follow the next installation.
     if entry.retention == Retention::Managed && entry.resident.idle() {
         entries.remove(victim);
@@ -131,8 +152,14 @@ fn quarantine(root: &Path, cache: &Cache, victim: &str) -> Result<Option<PathBuf
     Ok(path)
 }
 
-fn file_id(info: &fs::Metadata) -> (u64, u64, i64, i64) {
-    (info.dev(), info.ino(), info.ctime(), info.ctime_nsec())
+fn file_id(info: &fs::Metadata) -> FileIdentity {
+    FileIdentity {
+        dev: info.dev(),
+        ino: info.ino(),
+        len: info.len(),
+        modified: (info.mtime(), info.mtime_nsec()),
+        changed: (info.ctime(), info.ctime_nsec()),
+    }
 }
 
 fn inventory(root: &Path, current: &str) -> Result<Cache> {
@@ -203,13 +230,15 @@ impl History {
         let digest = bind.execd_digest().ok_or_else(invalid)?;
         Ok(Some(Arc::new(Self {
             root: root.to_owned(),
-            current: digest.to_owned(),
+            current: recovery::measure_execd(bind)?,
             cache_bytes,
             flights: Mutex::default(),
             slots: Arc::new(Semaphore::new(2)),
             maintenance: Mutex::default(),
             #[cfg(test)]
             operations: Default::default(),
+            #[cfg(test)]
+            remeasurements: Default::default(),
             #[cfg(test)]
             before_retire: Default::default(),
             #[cfg(test)]
@@ -233,7 +262,7 @@ impl History {
 
     // Preserve a controller's pin until an in-flight eviction completes.
     fn pin_digest(&self, digest: &str) -> (Option<Pin>, Option<OwnedNotified>) {
-        if digest == self.current {
+        if digest == self.current.digest {
             return (None, None);
         }
         let mut entries = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -359,19 +388,57 @@ impl History {
         }
         reservation?;
         let result = cleanup.and_then(|()| install(&self.root, digest, data));
-        if result.is_err() {
+        if let Ok(tree) = &result {
+            self.remember(tree)?;
+        } else {
             // The rename may already have committed before a directory sync failed.
             let tree = self.root.join("execd").join(digest);
             let bytes = tree.join(ELF).symlink_metadata().map_or(0, |m| m.len());
             let mut entries = self.cache.lock().map_err(io)?;
-            entries.get_mut(digest).ok_or_else(invalid)?.resident.bytes = bytes;
+            let entry = entries.get_mut(digest).ok_or_else(invalid)?;
+            entry.verified = None;
+            entry.resident.bytes = bytes;
         }
         result
     }
 
-    async fn measure(bind: &Bootstrap) -> Result<VerifiedTree> {
-        let bind = bind.clone();
-        blocking(move || recovery::measure_execd(&bind)).await
+    fn remember(&self, proof: &VerifiedTree) -> Result<()> {
+        if let Some(entry) = self.cache.lock().map_err(io)?.get_mut(&proof.digest) {
+            if entry.evicting.is_none() && entry.resident.bytes == proof.identity.len {
+                entry.verified = Some(proof.clone());
+            }
+        }
+        Ok(())
+    }
+
+    // Never reconstruct a proof from the digest directory name or inventory.
+    // Recheck the complete bind on every use, outside the cache lock.
+    pub(crate) fn verified_local(&self, bind: &Bootstrap) -> Result<VerifiedTree> {
+        let digest = self.validate(bind)?;
+        let cached = if digest == self.current.digest {
+            Some(self.current.clone())
+        } else {
+            self.cache
+                .lock()
+                .map_err(io)?
+                .get(digest)
+                .and_then(|e| e.verified.clone())
+        };
+        if let Some(tree) = cached {
+            tree.recheck(bind)?;
+            return Ok(tree);
+        }
+        let proof = recovery::measure_execd(bind)?;
+        #[cfg(test)]
+        self.remeasurements
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.remember(&proof)?;
+        Ok(proof)
+    }
+
+    async fn local(self: &Arc<Self>, bind: &Bootstrap) -> Result<VerifiedTree> {
+        let (history, bind) = (self.clone(), bind.clone());
+        blocking(move || history.verified_local(&bind)).await
     }
 
     // A cold restart may outlive the checkpoint. Its controller still pins
@@ -385,10 +452,7 @@ impl History {
             Some(cp) if cp.store.shared_scope().is_some() => {
                 self.prepare(&cp.store, bind, true).await
             }
-            _ => {
-                self.validate(bind)?;
-                Self::measure(bind).await
-            }
+            _ => self.local(bind).await,
         }
     }
 
@@ -481,13 +545,13 @@ impl History {
         // Filesystem backends check their mount and namespace on access.
         let archive = blocking(move || store.execd_store());
         if !restore {
-            return Self::ensure_archived(archive.await?, bind).await;
+            return self.ensure_archived(archive.await?, bind).await;
         }
-        if digest == self.current {
-            return Self::measure(&bind).await;
+        if digest == self.current.digest {
+            return self.local(&bind).await;
         }
         if tokio::fs::try_exists(&bind.root).await.map_err(io)? {
-            match Self::measure(&bind).await {
+            match self.local(&bind).await {
                 Ok(tree) => return Ok(tree),
                 Err(error) => {
                     adx_observability::warn!(%error, %digest, "reloading invalid Execd cache entry")
@@ -499,28 +563,29 @@ impl History {
         blocking(move || self.cache_install(&key, &data)).await
     }
 
-    async fn ensure_archived(store: Store, bind: Bootstrap) -> Result<VerifiedTree> {
-        let digest = bind.execd_digest().ok_or_else(invalid)?.to_owned();
-        let size = tokio::fs::metadata(Path::new(&bind.root).join(ELF))
-            .await
-            .map_err(io)?
-            .len() as usize;
-        if store.present(&digest, size).await? {
-            // Measure the local ELF inside the shared flight. Each capture
-            // still rechecks its own bind against the verified file identity.
-            return Self::measure(&bind).await;
+    async fn ensure_archived(
+        self: &Arc<Self>,
+        store: Store,
+        bind: Bootstrap,
+    ) -> Result<VerifiedTree> {
+        let proof = self.local(&bind).await?;
+        let size = usize::try_from(proof.identity.len).map_err(io)?;
+        if store.present(&proof.digest, size).await? {
+            return Ok(proof);
         }
-        // Store::create hashes these bytes. Capture only needs to recheck identity.
-        let (bytes, identity) = blocking(move || {
+        // An absent archive still requires a verified content upload.
+        let source = proof.clone();
+        let bytes = blocking(move || {
             let file = File::open(recovery::execd_file(&bind)?.0).map_err(io)?;
             let info = file.metadata().map_err(io)?;
+            source.check_file(&info)?;
             let bytes = read_file(file, info.len())?;
             adx_core::checkpoint::verify_elf(&bytes, std::env::consts::ARCH)?;
-            Ok((bytes, file_id(&info)))
+            Ok(bytes)
         })
         .await?;
-        store.create(&digest, bytes).await?;
-        Ok(VerifiedTree { digest, identity })
+        store.create(&proof.digest, bytes).await?;
+        Ok(proof)
     }
 }
 
@@ -724,6 +789,17 @@ mod tests {
         );
         let second = backend("other");
         target.prepare(&second, &cold, false).await.unwrap();
+        // New, non-overlapping captures still check archive presence, but
+        // neither the deployment nor the installed tree needs another hash.
+        for _ in 0..2 {
+            source.prepare(&store, &a, false).await.unwrap();
+            target.prepare(&second, &cold, false).await.unwrap();
+            assert_eq!(source.verified_local(&a).unwrap().digest, digest);
+            assert_eq!(target.verified_local(&cold).unwrap().digest, digest);
+        }
+        let reads = |h: &History| h.remeasurements.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(reads(&source), 0);
+        assert_eq!(reads(&target), 0);
         let size = fs::metadata(Path::new(&cold.root).join(ELF)).unwrap().len();
         let key = b.execd_digest().unwrap();
         let data = fs::read(root.join("B.elf")).unwrap();
@@ -747,11 +823,15 @@ mod tests {
             proof.recheck_restart(&cold).await.is_err(),
             "replaced inode cannot reuse a measurement"
         );
-        assert!(History::measure(&cold).await.is_ok());
+        assert!(target.verified_local(&cold).is_err());
+        assert!(recovery::measure_execd(&cold).is_ok());
         // Under pressure the active pin and local recovery each independently
         // prohibit eviction. Once neither applies, an idle download is reusable space.
         // Restart must account for an earlier download before admitting new bytes.
         let restarted = History::open(&fixture("C"), budget).unwrap().unwrap();
+        assert_eq!(restarted.verified_local(&next).unwrap().digest, digest);
+        assert_eq!(restarted.verified_local(&next).unwrap().digest, digest);
+        assert_eq!(reads(&restarted), 1);
         assert!(restarted.cache_install(key, &data).is_err());
         let retained = restarted.pin(&next);
         restarted.inventory_ready();
@@ -864,7 +944,7 @@ mod tests {
         let mut corrupt = fs::read(&cached).unwrap();
         *corrupt.last_mut().unwrap() ^= 1;
         fs::write(cached, corrupt).unwrap();
-        assert!(History::measure(&next).await.is_err());
+        assert!(c.verified_local(&next).is_err());
         assert!(c.prepare(&second, &next, false).await.is_err());
         c.prepare(&second, &next, true).await.unwrap();
         assert_eq!(recovery::verify_execd(&next).unwrap(), digest);

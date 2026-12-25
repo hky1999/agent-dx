@@ -3216,7 +3216,7 @@ async fn execd_bind_create_restore_and_session_measurements() {
     )
     .await
     .unwrap();
-    let (adapter, _harness) = connect_config(server.clone(), config).await;
+    let (adapter, _harness) = connect_config(server.clone(), config.clone()).await;
     let labels = adapter.recovery_labels();
     let mixed =
         adxlet::runtime_router::RuntimeRouter::new(Some(adapter.clone()), Some(jiuwenbox)).unwrap();
@@ -3286,6 +3286,21 @@ async fn execd_bind_create_restore_and_session_measurements() {
     fs::write(tree.join("extra"), b"").unwrap();
     assert!(adapter.recovery_profile(&environment, None).is_err());
     fs::remove_file(tree.join("extra")).unwrap();
+    // The original deployment proof must not transfer to a new inode, even
+    // if the replacement contains identical bytes. A new session measures it.
+    let replacement = tmp.path().join("replacement");
+    fs::copy(&binary, &replacement).unwrap();
+    fs::rename(replacement, &binary).unwrap();
+    assert!(adapter.recovery_profile(&environment, None).is_err());
+    let (adapter, _restarted) = connect_config(server.clone(), config).await;
+    assert_eq!(
+        adapter.recovery_profile(&environment, None).unwrap(),
+        profile
+    );
+    let mut damaged = elf.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(&binary, damaged).unwrap();
+    assert!(adapter.recovery_profile(&environment, None).is_err());
     fs::write(&binary, [&elf[..], b"drift"].concat()).unwrap();
     assert!(adapter.recovery_profile(&environment, None).is_err());
     fs::remove_file(&binary).unwrap();

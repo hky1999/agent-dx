@@ -47,6 +47,8 @@ adxlet 配置增加可选的 `checkpoint_dir`，例如：
 
 sandboxd 必须支持 checkpoint／restore，并通过 runtime capabilities 提供 Execd 的 checkpoint handoff 和 restore environment 路径。adxlet 从能力信息注入这两个路径。Firecracker 的 Linux/KVM、guest kernel、initrd 和网络条件由运行环境提供；本阶段不会替部署环境启动 sandboxd。
 
+部署方须保证 bind 方式的 Execd 目录在 adxlet 运行期间不可变。连接 sandboxd 时校验部署版本的 ELF 和 SHA-256。每次本地或共享捕获仍核对绑定路径、预期摘要、目录结构、权限、设备号、inode、长度、mtime 和 ctime。替换当前文件须启动新的 adxlet 会话。历史版本在验证下载并安装后复用校验结果，驱逐时丢弃。进程重启后，磁盘上原有的历史版本首次使用时重新计算摘要。校验结果只存于本进程，不会写回快照。每次共享捕获仍确认归档存在，首次归档及跨节点下载仍校验文件内容。
+
 暂停 TTL 控制恢复点过期，不是实例最大存活时间。节点每 30 秒扫描一次，清理动作与实例操作串行：暂停实例过期后删除；已经恢复运行的实例只清理过期制品。显式删除也清理本地恢复点。
 
 ## 失败与重试

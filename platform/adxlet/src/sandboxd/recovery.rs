@@ -94,18 +94,20 @@ pub(super) fn verify_envd(profile: &RuntimeProfile) -> Result<()> {
     Ok(())
 }
 
-/// Called at node preparation and at capture/restore, never on ordinary Create.
+/// Full verification for callers without a session proof.
 pub(crate) fn verify_execd(bootstrap: &Bootstrap) -> Result<String> {
     measure_execd(bootstrap).map(|tree| tree.digest)
 }
 
 pub(crate) fn measure_execd(bootstrap: &Bootstrap) -> Result<VerifiedTree> {
-    let (path, _) = execd_file(bootstrap)?;
+    let (path, before) = execd_file(bootstrap)?;
     let (digest, info) = measure_binary(&path, std::env::consts::ARCH)?;
     if Some(digest.as_str()) != bootstrap.execd_digest() {
         return Err(Error::Invalid("Execd digest mismatch".into()));
     }
-    Ok(VerifiedTree::new(digest, &info))
+    let tree = VerifiedTree::new(digest, &info);
+    tree.check_file(&before)?;
+    Ok(tree)
 }
 
 pub(crate) fn execd_file(bootstrap: &Bootstrap) -> Result<(PathBuf, std::fs::Metadata)> {
@@ -275,6 +277,7 @@ mod tests {
         );
         let driver = Sandboxd {
             history: None,
+            local_execd: None,
             client: super::super::proto::sandbox_service_client::SandboxServiceClient::new(
                 tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy(),
             ),
