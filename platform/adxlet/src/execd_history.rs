@@ -51,7 +51,7 @@ impl VerifiedTree {
     }
 }
 
-type Flight = WeakShared<BoxFuture<'static, Result<Option<VerifiedTree>>>>;
+type Flight = WeakShared<BoxFuture<'static, Result<VerifiedTree>>>;
 type FlightKey = (String, String, bool);
 type Flights = Mutex<BTreeMap<FlightKey, Flight>>;
 
@@ -382,10 +382,9 @@ impl History {
         bind: &Bootstrap,
     ) -> Result<VerifiedTree> {
         match &services.checkpoint {
-            Some(cp) if cp.store.shared_scope().is_some() => self
-                .prepare(&cp.store, bind, true)
-                .await?
-                .ok_or(Error::Conflict),
+            Some(cp) if cp.store.shared_scope().is_some() => {
+                self.prepare(&cp.store, bind, true).await
+            }
             _ => {
                 self.validate(bind)?;
                 Self::measure(bind).await
@@ -407,8 +406,7 @@ impl History {
         }
         tokio::time::timeout(services.operation_timeout, self.prepare(store, bind, true))
             .await
-            .map_err(|_| Error::Unavailable("Execd preparation timed out".into()))??
-            .ok_or(Error::Conflict)
+            .map_err(|_| Error::Unavailable("Execd preparation timed out".into()))?
     }
 
     pub(crate) async fn prepare(
@@ -416,7 +414,7 @@ impl History {
         store: &Arc<dyn CheckpointAccess>,
         bind: &Bootstrap,
         restore: bool,
-    ) -> Result<Option<VerifiedTree>> {
+    ) -> Result<VerifiedTree> {
         let digest = self.validate(bind)?;
         let scope = store.shared_scope().ok_or_else(invalid)?;
         let key = (scope.to_owned(), digest.to_owned(), restore);
@@ -444,7 +442,7 @@ impl History {
         store: Arc<dyn CheckpointAccess>,
         bind: Bootstrap,
         key: FlightKey,
-    ) -> Result<Option<VerifiedTree>> {
+    ) -> Result<VerifiedTree> {
         let (_, ref digest, restore) = key;
         let (pin, evicting) = self.pin_digest(digest);
         if let Some(wait) = evicting {
@@ -475,7 +473,7 @@ impl History {
         store: Arc<dyn CheckpointAccess>,
         bind: Bootstrap,
         restore: bool,
-    ) -> Result<Option<VerifiedTree>> {
+    ) -> Result<VerifiedTree> {
         let digest = bind.execd_digest().ok_or_else(invalid)?;
         #[cfg(test)]
         self.operations
@@ -486,11 +484,11 @@ impl History {
             return Self::ensure_archived(archive.await?, bind).await;
         }
         if digest == self.current {
-            return Self::measure(&bind).await.map(Some);
+            return Self::measure(&bind).await;
         }
         if tokio::fs::try_exists(&bind.root).await.map_err(io)? {
             match Self::measure(&bind).await {
-                Ok(tree) => return Ok(Some(tree)),
+                Ok(tree) => return Ok(tree),
                 Err(error) => {
                     adx_observability::warn!(%error, %digest, "reloading invalid Execd cache entry")
                 }
@@ -498,19 +496,19 @@ impl History {
         }
         let data = archive.await?.read(digest).await?;
         let key = digest.to_owned();
-        blocking(move || self.cache_install(&key, &data))
-            .await
-            .map(Some)
+        blocking(move || self.cache_install(&key, &data)).await
     }
 
-    async fn ensure_archived(store: Store, bind: Bootstrap) -> Result<Option<VerifiedTree>> {
+    async fn ensure_archived(store: Store, bind: Bootstrap) -> Result<VerifiedTree> {
         let digest = bind.execd_digest().ok_or_else(invalid)?.to_owned();
         let size = tokio::fs::metadata(Path::new(&bind.root).join(ELF))
             .await
             .map_err(io)?
             .len() as usize;
         if store.present(&digest, size).await? {
-            return Ok(None);
+            // Measure the local ELF inside the shared flight. Each capture
+            // still rechecks its own bind against the verified file identity.
+            return Self::measure(&bind).await;
         }
         // Store::create hashes these bytes. Capture only needs to recheck identity.
         let (bytes, identity) = blocking(move || {
@@ -522,7 +520,7 @@ impl History {
         })
         .await?;
         store.create(&digest, bytes).await?;
-        Ok(Some(VerifiedTree { digest, identity }))
+        Ok(VerifiedTree { digest, identity })
     }
 }
 
@@ -676,14 +674,28 @@ mod tests {
         let mut repeat = Box::pin(source.prepare(&other_store, &a, false));
         assert!(futures_util::poll!(&mut repeat).is_pending());
         assert_eq!(source.slots.available_permits(), 1);
-        assert!(repeat.await.unwrap().is_some());
+        assert_eq!(repeat.await.unwrap().recheck(&a).unwrap(), digest);
         assert_eq!(
             source.operations.load(std::sync::atomic::Ordering::Relaxed),
             1
         );
-        let upload = source.prepare(&store, &a, false).await.unwrap().unwrap();
+        let upload = source.prepare(&store, &a, false).await.unwrap();
         assert_eq!(upload.recheck(&a).unwrap(), digest);
-        assert!(source.prepare(&store, &a, false).await.unwrap().is_none());
+        // An archive hit must still measure the local ELF once for the whole
+        // concurrent capture, with a proof that each caller can recheck.
+        let before = source.operations.load(std::sync::atomic::Ordering::Relaxed);
+        let captures =
+            futures_util::future::join_all((0..100).map(|_| source.prepare(&store, &a, false)))
+                .await;
+        assert_eq!(
+            source.operations.load(std::sync::atomic::Ordering::Relaxed),
+            before + 1
+        );
+        for capture in captures {
+            let proof = capture.unwrap();
+            assert_eq!(proof.recheck(&a).unwrap(), digest);
+            assert!(proof.recheck(&b).is_err());
+        }
         let small = History::open(&b, 1).unwrap().unwrap();
         assert!(matches!(
             small.prepare(&store, &cold, true).await,
@@ -698,7 +710,7 @@ mod tests {
             target.operations.load(std::sync::atomic::Ordering::Relaxed),
             2
         );
-        let mut verified = results.into_iter().map(|result| result.unwrap().unwrap());
+        let mut verified = results.into_iter().map(Result::unwrap);
         let proof = verified.next().unwrap();
         assert_eq!(proof.recheck(&cold).unwrap(), digest);
         for tree in verified {
@@ -802,11 +814,7 @@ mod tests {
         let mut waiting_victim = Box::pin(retry_node.prepare(&store, &retiring, true));
         assert!(futures_util::poll!(&mut waiting_victim).is_pending());
         assert_eq!(retry_node.slots.available_permits(), 1);
-        assert!(retry_node
-            .prepare(&store, &b, true)
-            .await
-            .unwrap()
-            .is_some());
+        retry_node.prepare(&store, &b, true).await.unwrap();
         assert!(retry_node.maintenance.try_lock().is_err());
         let (renamed, cleaning) = tokio::sync::oneshot::channel();
         let (finish, blocked) = tokio::sync::oneshot::channel();
@@ -824,13 +832,9 @@ mod tests {
         // C has an archive. It must finish reinstalling and free the second slot
         // for B while A is still cleaning up the old C directory.
         let progress = tokio::time::timeout(deadline, async {
-            assert!(waiting_victim.await.unwrap().is_some());
+            waiting_victim.await.unwrap();
             assert_eq!(retry_node.slots.available_permits(), 1);
-            assert!(retry_node
-                .prepare(&store, &b, true)
-                .await
-                .unwrap()
-                .is_some());
+            retry_node.prepare(&store, &b, true).await.unwrap();
         })
         .await;
         finish.send(()).unwrap();
@@ -861,6 +865,7 @@ mod tests {
         *corrupt.last_mut().unwrap() ^= 1;
         fs::write(cached, corrupt).unwrap();
         assert!(History::measure(&next).await.is_err());
+        assert!(c.prepare(&second, &next, false).await.is_err());
         c.prepare(&second, &next, true).await.unwrap();
         assert_eq!(recovery::verify_execd(&next).unwrap(), digest);
         c.release_snapshot(&snapshot.artifact.location);

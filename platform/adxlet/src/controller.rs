@@ -1434,7 +1434,7 @@ impl Controller {
             return self.recovery_profile(None).await;
         };
         let tree = history.prepare(store, bind, false).await?;
-        let mut profile = self.recovery_profile(tree).await?;
+        let mut profile = self.recovery_profile(Some(tree)).await?;
         profile.insert(
             RECOVERY_EXECD_HISTORY.into(),
             history.root.display().to_string(),
