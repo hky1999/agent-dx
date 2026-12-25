@@ -279,6 +279,9 @@ impl Controller {
             );
             error
         };
+        // Never persist the access proof. Resuming directly at Sealed must
+        // validate the stored artifact and acquire any backend pin again.
+        let mut sealed_access = None;
         loop {
             match pending.stage {
                 PublicationStage::Captured(policy) => {
@@ -311,9 +314,9 @@ impl Controller {
                     pending.stage = PublicationStage::ReadyToSeal(inputs);
                 }
                 PublicationStage::ReadyToSeal(inputs) => {
-                    pending.snapshot.artifact = services
+                    (pending.snapshot.artifact, sealed_access) = services
                         .store
-                        .seal(&pending.staged)
+                        .seal_for_hold(&pending.staged)
                         .await
                         .map_err(|error| step_error("seal-artifact", error))?;
                     let deferred = inputs.validate_seal(&pending.snapshot.artifact)?;
@@ -324,11 +327,14 @@ impl Controller {
                 PublicationStage::Sealed(inputs) => {
                     // Even a runtime that does not retain output needs a
                     // published temporary hold before catalog publication.
-                    let access = services
-                        .store
-                        .prepare_restore(&pending.snapshot.artifact)
-                        .await
-                        .map_err(|error| step_error("prepare-artifact-hold", error))?;
+                    let access = match sealed_access.take() {
+                        Some(access) => access,
+                        None => services
+                            .store
+                            .prepare_restore(&pending.snapshot.artifact)
+                            .await
+                            .map_err(|error| step_error("prepare-artifact-hold", error))?,
+                    };
                     self.hold_artifact(pending.snapshot.artifact.clone(), access);
                     self.rotate_inputs(&inputs);
                     self.record.revision =

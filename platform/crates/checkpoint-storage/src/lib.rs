@@ -87,6 +87,15 @@ pub trait CheckpointAccess: Send + Sync {
     /// files without forcing writeback; shared backends complete their persistence barrier.
     /// The caller must still commit authoritative metadata before acknowledging.
     async fn seal(&self, staged: &Path) -> Result<CheckpointArtifact>;
+    /// Return access only if this seal validated the immutable capture for an
+    /// immediate execution hold. Never reuse it for a later restore or retry.
+    /// Backends needing a cache lease keep the ordinary prepare_restore path.
+    async fn seal_for_hold(
+        &self,
+        staged: &Path,
+    ) -> Result<(CheckpointArtifact, Option<RestoreAccess>)> {
+        Ok((self.seal(staged).await?, None))
+    }
     async fn prepare_restore(&self, artifact: &CheckpointArtifact) -> Result<RestoreAccess>;
     /// Protect an execution's reference without reading or materializing its files.
     /// Backends without a reusable cache rely on the authoritative retention catalog.

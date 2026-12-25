@@ -1,11 +1,13 @@
 //! Direct filesystem access: capture and restore keep the same pathname.
 mod mount;
-use super::{io_error, scan, CheckpointAccess, RestoreAccess};
+use super::{io_error, CheckpointAccess, RestoreAccess};
 use adx_core::{CheckpointArtifact, Error, Result};
 use async_trait::async_trait;
 use mount::MountGuard;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
+
+const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -201,30 +203,35 @@ fn namespace_scope(root: &Path) -> Result<String> {
     }
     read_namespace_scope(root)
 }
-pub(crate) fn sync_inventory(
-    root: &Path,
-    files: &mut Vec<(PathBuf, u64)>,
-    path: &Path,
-) -> Result<()> {
+fn sync_inventory(root: &Path, files: &mut Vec<(PathBuf, u64)>, path: &Path) -> Result<u64> {
+    let mut total = 0u64;
     for entry in std::fs::read_dir(path).map_err(io_error)? {
         let entry = entry.map_err(io_error)?;
         let kind = entry.file_type().map_err(io_error)?;
-        if kind.is_dir() {
-            sync_inventory(root, files, &entry.path())?;
+        let size = if kind.is_dir() {
+            sync_inventory(root, files, &entry.path())?
         } else if kind.is_file() {
             let file = std::fs::File::open(entry.path()).map_err(io_error)?;
+            let metadata = file.metadata().map_err(io_error)?;
+            if !metadata.is_file() {
+                return Err(Error::Conflict);
+            }
             file.sync_all().map_err(io_error)?;
             files.push((
                 entry.path().strip_prefix(root).map_err(io_error)?.into(),
-                file.metadata().map_err(io_error)?.len(),
+                metadata.len(),
             ));
+            metadata.len()
         } else {
             return Err(Error::Invalid(
                 "checkpoint contains symlink or special file".into(),
             ));
-        }
+        };
+        total = total
+            .checked_add(size)
+            .ok_or_else(|| Error::Invalid("checkpoint size overflow".into()))?;
     }
-    Ok(())
+    Ok(total)
 }
 #[async_trait]
 impl CheckpointAccess for FilesystemCheckpointStore {
@@ -285,18 +292,28 @@ impl CheckpointAccess for FilesystemCheckpointStore {
         self.seal(staged).await
     }
     async fn seal(&self, staged: &Path) -> Result<CheckpointArtifact> {
+        self.seal_for_hold(staged)
+            .await
+            .map(|(artifact, _)| artifact)
+    }
+    async fn seal_for_hold(
+        &self,
+        staged: &Path,
+    ) -> Result<(CheckpointArtifact, Option<RestoreAccess>)> {
         let id = self.staged_id(staged)?;
+        if staged != self.root.join("artifacts").join(&id) {
+            return Err(Error::Invalid("non-canonical capture path".into()));
+        }
         let staged = staged.to_owned();
         let root = self.root.clone();
         let alias = self.alias.clone();
         let scope = self.scope.clone();
-        tokio::task::spawn_blocking(move || {
-            let size = scan(&staged)?;
+        let (artifact, access) = tokio::task::spawn_blocking(move || {
+            let mut files = Vec::new();
+            let size = sync_inventory(&staged, &mut files, &staged)?;
             if size == 0 {
                 return Err(Error::Invalid("empty checkpoint".into()));
             }
-            let mut files = Vec::new();
-            sync_inventory(&staged, &mut files, &staged)?;
             files.sort();
             let bytes = serde_json::to_vec(&Manifest {
                 version: 1,
@@ -304,8 +321,13 @@ impl CheckpointAccess for FilesystemCheckpointStore {
                 files,
             })
             .map_err(io_error)?;
-            let target = root.join("manifests").join(format!("{id}.json"));
-            if target.exists() {
+            if bytes.len() > MAX_MANIFEST_BYTES {
+                return Err(Error::Invalid("manifest too large".into()));
+            }
+            let manifests = root.join("manifests");
+            let target = manifests.join(format!("{id}.json"));
+            let fresh = !target.try_exists().map_err(io_error)?;
+            if !fresh {
                 if std::fs::read(&target).map_err(io_error)? != bytes {
                     return Err(Error::Conflict);
                 }
@@ -323,15 +345,25 @@ impl CheckpointAccess for FilesystemCheckpointStore {
                 file.sync_all().map_err(io_error)?;
                 std::fs::rename(&tmp, &target).map_err(io_error)?;
             }
-            Ok(CheckpointArtifact {
-                storage: alias,
-                scope,
-                location: id,
-                size_bytes: size,
-            })
+            // A prior attempt may have renamed the manifest and then failed
+            // this barrier. Complete it on replay before acknowledging a seal.
+            std::fs::File::open(manifests)
+                .and_then(|dir| dir.sync_all())
+                .map_err(io_error)?;
+            Ok((
+                CheckpointArtifact {
+                    storage: alias,
+                    scope,
+                    location: id,
+                    size_bytes: size,
+                },
+                fresh.then(|| RestoreAccess::local(staged)),
+            ))
         })
         .await
-        .map_err(io_error)?
+        .map_err(io_error)??;
+        self.ready()?;
+        Ok((artifact, access))
     }
     async fn prepare_restore(&self, artifact: &CheckpointArtifact) -> Result<RestoreAccess> {
         let path = self.artifact_path(artifact)?;
@@ -350,11 +382,11 @@ impl CheckpointAccess for FilesystemCheckpointStore {
         .map_err(io_error)?;
         let mut bytes = Vec::new();
         manifest_file
-            .take(4 * 1024 * 1024 + 1)
+            .take(MAX_MANIFEST_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .await
             .map_err(io_error)?;
-        if bytes.len() > 4 * 1024 * 1024 {
+        if bytes.len() > MAX_MANIFEST_BYTES {
             return Err(Error::Invalid("manifest too large".into()));
         }
         let manifest: Manifest = serde_json::from_slice(&bytes).map_err(io_error)?;
@@ -442,6 +474,40 @@ mod tests {
         invalid["filesystem"] = serde_json::json!("juicefs");
         assert!(serde_json::from_value::<crate::StorageConfig>(invalid.clone()).is_err());
         assert!(serde_json::from_value::<crate::reclaim::ReclaimerConfig>(invalid).is_err());
+    }
+
+    #[tokio::test]
+    async fn seal_for_hold_binds_only_a_fresh_canonical_capture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FilesystemCheckpointStore::open(
+            "shared".into(),
+            tmp.path().into(),
+            "captures".into(),
+            false,
+        )
+        .unwrap();
+        let staged = store.begin_capture().await.unwrap();
+        let nested = staged.join("image");
+        std::fs::create_dir(&nested).unwrap();
+        let data = nested.join("data");
+        std::fs::write(&data, b"data").unwrap();
+        std::fs::write(staged.join("descriptor"), b"x").unwrap();
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&staged, &alias).unwrap();
+        assert!(store.seal_for_hold(&alias).await.is_err());
+        let (artifact, access) = store.seal_for_hold(&staged).await.unwrap();
+        assert_eq!(access.as_deref(), Some(staged.as_path()));
+        assert_eq!(artifact.size_bytes, 5);
+        let (again, replay) = store.seal_for_hold(&staged).await.unwrap();
+        assert_eq!(again, artifact);
+        assert!(replay.is_none());
+        std::fs::write(&data, b"changed").unwrap();
+        assert!(store.prepare_restore(&artifact).await.is_err());
+        assert!(store.seal_for_hold(&staged).await.is_err());
+        std::fs::remove_file(&data).unwrap();
+        std::os::unix::fs::symlink(staged.join("descriptor"), &data).unwrap();
+        assert!(store.seal_for_hold(&staged).await.is_err());
+        assert!(store.prepare_restore(&artifact).await.is_err());
     }
 
     #[tokio::test]
