@@ -39,11 +39,12 @@ impl Session {
         format!("{}:snapshots", self.store.key)
     }
     pub(super) async fn snapshot_raw(&self, id: &str) -> Result<Option<String>> {
-        let [header_value] = self.store.fields([HEADER.into()]).await?;
+        let ([header_value], raw) = self
+            .store
+            .snapshot_facts(&self.snapshots_key(), id, [HEADER])
+            .await?;
         self.header(&header_value)?;
-        let mut command = redis::cmd("HGET");
-        command.arg(self.snapshots_key()).arg(id);
-        self.store.query(command).await
+        Ok(raw)
     }
     async fn snapshot_cas(&self, id: &str, old: Option<&str>, next: &mut Snapshot) -> Result<bool> {
         self.snapshot_cas_with_source(id, old, next, SourceFence::default())
@@ -270,27 +271,36 @@ impl Session {
         }
         let node_session_field = format!("node-session:{}", record.source_node_id);
         for attempt in 0..ATTEMPTS {
-            if let Some((assignment, session_id)) = publisher {
-                let [current_session] = self.store.fields([node_session_field.clone()]).await?;
+            let source_field = format!("environment:{}", record.template.id);
+            let (existing, source) = if let Some((assignment, session_id)) = publisher {
+                let ([header, current_session, source], existing) = self
+                    .store
+                    .snapshot_facts(
+                        &self.snapshots_key(),
+                        &record.id,
+                        [HEADER, &node_session_field, &source_field],
+                    )
+                    .await?;
+                self.header(&header)?;
                 if assignment.node_id != record.source_node_id
                     || current_session.as_deref() != Some(session_id)
                 {
                     return Err(Error::Conflict);
                 }
-            }
-            if let Some(raw) = self.snapshot_raw(&record.id).await? {
-                let old: Snapshot = decode(&raw)?;
-                old.validate()?;
+                (existing, source)
+            } else {
+                (self.snapshot_raw(&record.id).await?, None)
+            };
+            if let Some(raw) = existing {
+                let old = Self::decode_snapshot(&record.id, &raw)?;
                 return if old.same_content(&record) && old.state == SnapshotState::Ready {
                     Ok(old)
                 } else {
                     Err(Error::Conflict)
                 };
             }
-            let source_field = format!("environment:{}", record.template.id);
             let source = if let Some((assignment, _)) = publisher {
-                let [raw] = self.store.fields([source_field.clone()]).await?;
-                let raw = raw.ok_or(Error::Conflict)?;
+                let raw = source.ok_or(Error::Conflict)?;
                 let stored: StoredEnvironment = decode(&raw)?;
                 stored.validate()?;
                 if stored.assignment != *assignment
@@ -685,6 +695,47 @@ async fn publish_reader_input(session: &Session, scope: &str) -> adx_core::Check
     snapshot.deferred_reclamation = !scope.is_empty();
     session.publish_snapshot(snapshot).await.unwrap();
     artifact
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires isolated real Redis"]
+async fn snapshot_publication_reads_the_expected_row_and_fences() {
+    let rig = transport_test_redis::Redis::new().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    session.refresh_inspection_inventory().await.unwrap();
+    publish_reader_input(&session, "fs:a6718340-43ac-421e-94a3-1753df70835f").await;
+    let mut put = redis::cmd("HSET");
+    put.arg(&session.store.key)
+        .arg("node-session:node")
+        .arg("boot");
+    let _: u64 = session.store.query(put).await.unwrap();
+    let ([header, node, source], existing) = session
+        .store
+        .snapshot_facts(
+            &session.snapshots_key(),
+            "input",
+            [HEADER, "node-session:node", "environment:missing"],
+        )
+        .await
+        .unwrap();
+    session.header(&header).unwrap();
+    assert_eq!(node.as_deref(), Some("boot"));
+    assert!(source.is_none());
+    assert_eq!(
+        Session::decode_snapshot("input", existing.as_deref().unwrap()).unwrap(),
+        session.get_snapshot("input").await.unwrap()
+    );
+    assert!(matches!(
+        session.get_snapshot("unknown").await,
+        Err(Error::NotFound)
+    ));
+    // A missing row and a lost epoch must not both look like a new ID.
+    let _new = rig.store().await.begin(1).await.unwrap();
+    assert!(matches!(
+        session.get_snapshot("unknown").await,
+        Err(Error::Conflict)
+    ));
 }
 
 #[cfg(test)]

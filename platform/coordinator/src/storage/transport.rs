@@ -223,13 +223,28 @@ impl RedisStore {
             .cmd("HGET")
             .arg(format!("{}:business", self.key))
             .arg(field);
-        self.environment_facts(pipeline).await
+        self.control_and_row(pipeline).await
     }
 
-    async fn environment_facts(
+    /// Read the catalog row and its control predicates from one Redis view.
+    /// This is a read-only request. The later CAS still checks the raw bytes.
+    pub(super) async fn snapshot_facts<const N: usize>(
+        &self,
+        snapshots: &str,
+        id: &str,
+        fields: [&str; N],
+    ) -> Result<([Option<String>; N], Option<String>)> {
+        let mut pipeline = redis::pipe();
+        pipeline.atomic();
+        pipeline.cmd("HMGET").arg(&self.key).arg(&fields[..]);
+        pipeline.cmd("HGET").arg(snapshots).arg(id);
+        self.control_and_row(pipeline).await
+    }
+
+    async fn control_and_row<const N: usize>(
         &self,
         pipeline: redis::Pipeline,
-    ) -> Result<([Option<String>; 2], Option<String>)> {
+    ) -> Result<([Option<String>; N], Option<String>)> {
         let (control, other): (Vec<Option<String>>, Option<String>) = self
             .exchange(&Operation::ReadPipeline(pipeline), true)
             .await?;
