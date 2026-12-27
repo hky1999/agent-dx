@@ -85,6 +85,16 @@ enum StartState {
 }
 type Cell = Arc<tokio::sync::Mutex<StartState>>;
 
+// The controller protects both restore inputs and capture reservations before
+// dispatch. An uncertain reply never releases the corresponding hold.
+fn with_retention<T>(mut request: Request<T>) -> Request<T> {
+    request.metadata_mut().insert(
+        "x-checkpoint-retention",
+        tonic::metadata::MetadataValue::from_static("execution-v2"),
+    );
+    request
+}
+
 #[derive(Clone)]
 pub struct Sandboxd {
     history: Option<Arc<crate::execd_history::History>>,
@@ -564,13 +574,7 @@ impl Sandboxd {
                 .ok_or_else(|| Error::Invalid("checkpoint path is not UTF-8".into()))?
                 .into(),
         });
-        // The execution hold is installed before dispatch and outlives
-        // lazy readers. A retained-input runtime can skip filesystem pins.
-        request.metadata_mut().insert(
-            "x-checkpoint-retention",
-            tonic::metadata::MetadataValue::from_static("execution-v1"),
-        );
-        Ok(request)
+        Ok(with_retention(request))
     }
     async fn execute_start(
         &self,
@@ -1856,15 +1860,6 @@ impl RuntimeDriver for Sandboxd {
         self.rootfs_identity.clone()
     }
 
-    // Keep RuntimeDriver's conservative input retention: sandboxd can enable
-    // runsc background page loading independently of adxlet configuration.
-    // Firecracker also retains its caller-owned incremental memory base.
-    fn retains_capture_files(&self, runtime_class: &str) -> bool {
-        // Shared runsc inputs rotate using the committed capture marker
-        // in Controller::capture_inputs. Single-view runsc owns its pins.
-        runtime_class != "runsc"
-    }
-
     async fn stats(&self, runtime_id: &str) -> Result<crate::metrics::RuntimeUsage> {
         let value = Sandboxd::stats(self, runtime_id).await?;
         Ok(crate::metrics::RuntimeUsage {
@@ -1874,15 +1869,24 @@ impl RuntimeDriver for Sandboxd {
         })
     }
     async fn checkpoint_supported(&self, runtime: &str) -> Result<()> {
-        match self.capabilities(runtime).await? {
-            Some(info)
-                if info.supports_checkpoint_restore
-                    && !info.checkpoint_handoff_path.is_empty()
-                    && !info.restore_env_path.is_empty() =>
-            {
-                Ok(())
-            }
-            _ => Err(Error::UnsupportedCapability(
+        self.checkpoint_capabilities(runtime).await.map(drop)
+    }
+
+    async fn running_capture_policy(
+        &self,
+        class: &str,
+        runtime_id: &str,
+    ) -> Result<crate::CapturePolicy> {
+        use crate::CapturePolicy;
+        use proto::CheckpointInputPolicy;
+        let info = self.checkpoint_capabilities(class).await?;
+        match CheckpointInputPolicy::try_from(info.checkpoint_input_policy) {
+            Ok(CheckpointInputPolicy::Unspecified) => Ok(CapturePolicy::Keep),
+            Ok(CheckpointInputPolicy::Independent) => Ok(CapturePolicy::Independent),
+            Ok(CheckpointInputPolicy::DeclaredV1) => Ok(CapturePolicy::DeclaredV1 {
+                execution: self.physical_id(runtime_id).await?.ok_or(Error::NotFound)?,
+            }),
+            Err(_) => Err(Error::UnsupportedCapability(
                 UnsupportedCapability::CheckpointRestore,
             )),
         }
@@ -2141,6 +2145,20 @@ impl RuntimeDriver for Sandboxd {
 }
 
 impl Sandboxd {
+    async fn checkpoint_capabilities(&self, runtime: &str) -> Result<proto::RuntimeInfo> {
+        match self.capabilities(runtime).await? {
+            Some(info)
+                if info.supports_checkpoint_restore
+                    && !info.checkpoint_handoff_path.is_empty()
+                    && !info.restore_env_path.is_empty() =>
+            {
+                Ok(info)
+            }
+            _ => Err(Error::UnsupportedCapability(
+                UnsupportedCapability::CheckpointRestore,
+            )),
+        }
+    }
     async fn capture_checkpoint(
         &self,
         runtime_id: &str,
@@ -2173,8 +2191,8 @@ impl Sandboxd {
                 .map_err(|_| Error::Invalid("checkpoint timeout overflow".into()))?,
             compress: false,
             leave_running,
-            // Empty delegates the capture strategy to the runtime's configured
-            // mode. The resulting artifact must still be independently usable.
+            // The runtime selects its configured strategy. Every exported
+            // generation must remain independently restorable.
             snapshot_type: String::new(),
         };
         let deadline = tokio::time::Instant::now() + duration;
@@ -2185,11 +2203,7 @@ impl Sandboxd {
                     .unwrap_or(u32::MAX)
                     .max(1),
             );
-            let mut req = Request::new(body);
-            req.metadata_mut().insert(
-                "x-checkpoint-retention",
-                tonic::metadata::MetadataValue::from_static("execution-v1"),
-            );
+            let mut req = with_retention(Request::new(body));
             req.set_timeout(remaining);
             req
         };

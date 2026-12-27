@@ -575,12 +575,14 @@ impl Session {
         // The optimistic owner scan can straddle an Environment -> hold
         // transfer. Recheck empty results under exclusion through the Redis CAS.
         let _guard = self.guard_snapshot_input(&snapshot.artifact).await?;
-        let users = self.snapshot_input_users(&snapshot.artifact).await?;
-        if !users.is_empty() && !snapshot.can_defer_reclamation() {
-            return Err(Error::SnapshotInUse {
-                sandbox_ids: users.into_iter().collect(),
-                template_ids: Vec::new(),
-            });
+        if !snapshot.can_defer_reclamation() {
+            let users = self.snapshot_input_users(&snapshot.artifact).await?;
+            if !users.is_empty() {
+                return Err(Error::SnapshotInUse {
+                    sandbox_ids: users.into_iter().collect(),
+                    template_ids: Vec::new(),
+                });
+            }
         }
         let tenant = snapshot.template.tenant_id.clone();
         snapshot.delete(&tenant)?;
@@ -672,10 +674,10 @@ async fn publish_reader_input(
     let artifact = adx_core::CheckpointArtifact {
         storage: "shared".into(),
         scope: scope.into(),
-        location: "slot".into(),
+        location: "59fe98f8-6244-478a-9a85-13fca7db06e8".into(),
         size_bytes: 1,
     };
-    let snapshot = Snapshot::new(
+    let mut snapshot = Snapshot::new(
         "input".into(),
         vec![],
         template,
@@ -684,6 +686,7 @@ async fn publish_reader_input(
         artifact.clone(),
     )
     .unwrap();
+    snapshot.deferred_reclamation = !scope.is_empty();
     session.publish_snapshot(snapshot).await.unwrap();
     artifact
 }
@@ -730,6 +733,39 @@ async fn deletion_with_reader(runtime: &str) {
         .unwrap();
     assert!(!retired.collectable());
     assert!(retired.references.contains(&reader));
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires isolated real Redis"]
+async fn deletion_fences_a_restore_waiting_for_the_same_snapshot() {
+    let rig = transport_test_redis::Redis::new().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    session.refresh_inspection_inventory().await.unwrap();
+    let artifact =
+        publish_reader_input(&session, "fs:a6718340-43ac-421e-94a3-1753df70835f", "runsc").await;
+    let (guard, observed, _) = session.begin_snapshot_delete("input").await.unwrap();
+    let mut acquire = Box::pin(session.acquire_snapshot(
+        "input",
+        "tenant",
+        Reference::Restore {
+            environment_id: "late".into(),
+        },
+    ));
+    assert!(futures_util::poll!(tokio::task::unconstrained(acquire.as_mut())).is_pending());
+    let (snapshot, raw) = observed.unwrap();
+    let retired = session
+        .delete_observed_snapshot(snapshot, &raw)
+        .await
+        .unwrap();
+    drop(guard);
+    assert!(matches!(acquire.await, Err(Error::Conflict)));
+    assert!(retired.collectable());
+    let _deletion = session
+        .claim_maintenance_artifact_deletion(&artifact, Some("input"))
+        .await
+        .unwrap();
+    session.finish_snapshot_deletion(&retired).await.unwrap();
 }
 
 // A restore deletion may already have removed the Environment in Redis. A

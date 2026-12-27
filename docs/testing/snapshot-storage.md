@@ -159,9 +159,9 @@ Environment 删除后，已登记共享制品继续由 registry/引用/holds 和
 S3 的本地缓存 pin 和 Coordinator 的持久化执行引用共同保护输入；adxlet 重新对账时
 重建访问保护。代价是恢复输入的缓存占用时间更长，活跃输入可以暂时超过缓存预算。
 
-运行中创建新 checkpoint 时，runsc 不把新捕获输出作为后续执行输入；已有后台恢复
-输入继续受到保护。Firecracker 仍保留可能作为增量基线的新捕获文件。
-可复用 Snapshot 发布前仍先提交新制品的临时输入引用，发布成功后 runsc 释放该临时引用。
+adxlet 让 sandboxd 按运行时配置选择捕获方式，保存请求的 `snapshot_type` 留空。默认模式仍为全量。
+可复用 Snapshot 发布前先保护新输出。发布成功后，未声明输入策略的处理器继续保留输出。
+声明依赖的处理器按回执保留所需输入。例如使用私有发布基线的 Firecracker 可以只保留原始懒读输入，释放新输出的临时执行引用。公开快照仍由 Coordinator 保护。
 后台恢复需要配套的外部 sandboxd 开关与未压缩 split pages；它不改变本页的捕获和持久化发布合同。
 
 `seal()` 完成不代表 Environment/Snapshot 元数据已经提交；对外成功需要两者完成。
@@ -194,25 +194,31 @@ local-only 沿用异步写回语义，不强制 fsync，也不承诺主机断电
 API Server 即使配置 `local_first`，带 `snapshotId` 的创建也直接进入 Coordinator，
 避免任意入口节点绕过偏好。SDK 调用保持 `Environment.create(snapshot_id, ...)`。
 
-分布式文件系统上的普通 runsc 和 Firecracker Snapshot 支持逻辑删除。删除请求通过 Redis CAS 关闭新引用，
-已获取恢复引用的执行仍可重试。名称可重新使用，底层 UUID 不重复使用。Coordinator 在
+分布式文件系统上的普通 Snapshot 只有在捕获时验证并记录了延迟回收能力，才支持带活跃引用的逻辑删除。删除请求通过 Redis CAS 关闭新引用，
+公开列表不再展示该快照，按 ID 查询返回 HTTP 404。已获取恢复引用的执行仍可重试，节点可继续读取原制品。名称可重新使用，底层 UUID 不重复使用。Coordinator 在
 所有恢复、执行与失联节点的保护引用释放后才能回收。Golden 和模板绑定沿用原有规则。
 
 在双挂载模式下，先初始化同一前缀的 `store-id` 和 `store-scope`，再启动匹配的 sandboxd。
 给 runsc 配置 `checkpoint_mode = "incremental"`，`checkpoint_rw_root` 指向该前缀，
 `checkpoint_ro_root` 指向独立只读客户端上的同一前缀。保持本机可写层和重试目录私有。
-adxlet 在捕获前持久化预留引用，并随请求声明 `x-checkpoint-retention: execution-v1`。
-成功后核对 `runsc/reference.json` 中的存储范围、当前目录、原始输入和前一代。
-保留仍需按需读取的原始输入，确认新一代后才替换旧基线。停止式重试沿用原目录和期限。
-不确定的捕获保持受保护，不能按超时直接删除。升级前排空实验版捕获和运行实例。
+adxlet 从现有运行时能力查询读取 `checkpoint_input_policy`，在捕获前持久化本次执行的预留引用。
+未声明时保留捕获文件到执行结束。独立输出不需要新增执行引用，已有的恢复引用仍受保护。
+双挂载处理器通过 `DECLARED_V1` 宣告能力。adxlet 在持久化执行引用后，给恢复与保存请求加上 `x-checkpoint-retention: execution-v2`。
+确认双方版本匹配后再启用。此前实验快照、未完成捕获、运行实例和未清理的旧记录须先排空。
 
-Firecracker 使用相同的执行引用。adxlet 在恢复前保护原始制品，并在恢复和保存 RPC 中
-声明 `x-checkpoint-retention: execution-v1`。保存请求把 `snapshot_type` 留空，
-由 sandboxd 按运行时配置选择捕获方式。硬件 KVM 配合支持分层磁盘的 sandboxd 时，
-在 Firecracker 配置中设置同一对根目录，并把发布暂存目录放在写挂载的存储前缀之外。
-原始内存和磁盘保持只读，私写位于本机。Firecracker 不使用 runsc 的引用文件。
-兼容不同磁盘配置时，仍保守保留在线捕获的制品至执行退出。逻辑删除不承诺立即释放空间。
-本地制品、对象存储和 firecracker-pvm 沿用原有删除规则。
+处理器在预留制品根目录写入不可变的 `checkpoint-dependencies.json`。
+版本 1 绑定 `execution`（sandboxd 实例 ID）、`scope`（`fs:<UUID>`）和 `output`（本次预留 UUID）。
+`retained` 和 `released` 都是必填数组，只允许引用本次执行在同一存储范围持有的制品。
+`retained` 可包含新输出。只有已封存的旧输入可以列入 `released`。
+两者均为空时没有新增依赖或明确释放项。省略 ID 不能撤销任何旧引用。
+`binding` 是运行时私有字段。adxlet 只在封存结果和预留一致时更新本次执行的持有集合。
+普通快照记录 `deferred_reclamation`，Coordinator 重启后继续依据该记录处理删除。
+旧记录、未启用能力的处理器、本地快照和模板继续采用原有删除限制。
+
+运行时报告成功而声明缺失或无效时，不发布恢复点。可复用快照请求可在原持有者上重试读取声明。
+应用主动请求会收到失败回执，原输入与已交付的目录继续受保护。运行中捕获的回复丢失或超时时，
+保留未封存的目录直到确认执行停止，期间拒绝再次捕获。不要据此重试捕获或清理目录。
+停机式保存只在收到可重试的确认后沿用原目录和期限。隔离失联节点后再释放其持有的制品。
 
 其他 Snapshot 使用中删除立即返回 HTTP 409。
 

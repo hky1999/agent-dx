@@ -105,7 +105,7 @@ impl sandbox_service_server::SandboxService for Server {
                 .get_ref()
                 .checkpoint_info
                 .as_ref()
-                .map(|_| "execution-v1"),
+                .map(|_| "execution-v2"),
         );
         let request = request.into_inner();
         if self.advertise_pending {
@@ -251,7 +251,7 @@ impl sandbox_service_server::SandboxService for Server {
     ) -> Result<Response<CheckpointResponse>, Status> {
         assert_eq!(
             request.metadata().get("x-checkpoint-retention").unwrap(),
-            "execution-v1"
+            "execution-v2"
         );
         let r = request.into_inner();
         assert_eq!(r.id, "generated-backend-id");
@@ -315,6 +315,7 @@ impl sandbox_service_server::SandboxService for Server {
         let mut runtimes = vec![RuntimeInfo {
             runtime_class: "runsc".into(),
             supports_checkpoint_restore: true,
+            checkpoint_input_policy: CheckpointInputPolicy::Independent as i32,
             selective_egress_v1: false,
             supports_host_path_creation: self.host_path_creation,
             checkpoint_handoff_path: "/run/backend/checkpoint".into(),
@@ -467,7 +468,13 @@ async fn running_runsc_retains_input_after_restore_acknowledgement() {
     // Start may acknowledge before background page loading has finished.
     // The controller must retain its file access and durable input reference.
     assert!(adapter.retains_checkpoint_files(&source.runtime_class));
-    assert!(!adapter.retains_capture_files(&source.runtime_class));
+    assert_eq!(
+        adapter
+            .running_capture_policy(&source.runtime_class, "background-restore")
+            .await
+            .unwrap(),
+        adxlet::CapturePolicy::Independent
+    );
     adapter.remove("background-restore").await.unwrap();
 }
 fn spec() -> EnvironmentSpec {
