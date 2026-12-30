@@ -92,6 +92,10 @@ python build/e2e/firecracker/sdk_checkpoint.py \
 
 可复用快照与 workload checkpoint 共用后端超时换算：正的剩余预算向上取整到整秒，最少 1 秒；已过期预算不再发起捕获。发布等待仍使用原始截止时间，不因重试重新计时。退避抖动由 Environment ID 与 ownership generation 共同确定，避免同 generation 的环境全部使用同一偏移。
 
+对新分配的快照目录，首次发布预留失败或等待发布超时时，尚未调用 Execd prepare。存活的 adxlet 控制器通过生命周期重试或监控 tick 丢弃本次暂存目录，并以更新的 revision 发布预留释放。若提交再次失败或释放仅写入本地日志（Journaled），在同一 revision 重试提交。Coordinator 确认发布（Published）后才允许下一次捕获。回归覆盖 Coordinator 暂时不可用和本地日志等待超时，随后使用新操作 ID 创建快照并执行 Pause。已有准备操作的重放和已发出后端捕获的情况不适用此规则。
+
+首次发布失败后，同一存活控制器允许原请求在自动释放前后重试。若释放尚未完成，先在请求剩余时间内完成释放。操作 ID、原预期 revision、快照类型和名称必须匹配，仅允许跨过本次预留及释放产生的 revision 变化。完成记录保留原预期 revision。回归还验证其他操作推进版本后旧请求被拒绝，以及成功后重放不会重复捕获。
+
 capture 和源状态提交完成后，向 Coordinator 发布目录的 RPC 也使用本次快照操作的剩余预算，不再被普通控制 RPC 的短超时提前截断。调用方与 RPC 传输同时受原 deadline 约束；这不增加目录发布重试，也不将超时解释为写入一定未发生。超时仍保留同一 capture 的待发布进度和引用，供存活 owner 的同操作重试继续处理。真实回环 gRPC 回归覆盖普通 RPC 超时之后、快照预算以内的成功，以及原预算到期、源环境继续运行和不重复 capture 的恢复发布。
 
 准备阶段耗尽预算、且尚未调用后端 capture 时，通过 `abort_unstarted` 撤销准备并保留运行中的源环境；只有撤销无法确认时才沿用失败清理。capture 已成功后的发布失败会由存活的 owner 控制器保留阶段、原操作 ID、原 expected revision、暂存路径和快照元数据；同一请求重试继续发布同一个工件，不重复 capture、已完成阶段或 revision 推进。其他生命周期写操作不能越过这项待发布操作，删除仍可清理。新一次 RPC 可使用新的超时预算，但不能改变原操作的快照类型或名称。这个进度不是跨进程的持久恢复协议：节点进程重启仍按未封存 capture 的对账规则清理或退役执行；持久化的 execution-artifact 引用继续负责保护文件和资源归属。

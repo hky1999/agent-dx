@@ -148,6 +148,204 @@ fn shared_node(
 }
 
 #[tokio::test]
+async fn failed_snapshot_reservation_publication_releases_without_user_retry() {
+    for journaled in [false, true] {
+        let (temp, backend, _, mut spec, assignment) = fixture();
+        spec.runtime_class = "runsc".into();
+        backend
+            .declare_running_inputs
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        *backend.strict_revision.lock().unwrap() = true;
+        let (node, journal) = if journaled {
+            let (node, journal) = snapshot_journal_node(&temp, &backend, spec.resources);
+            (node, Some(journal))
+        } else {
+            (shared_node(&temp, &backend, &spec, false), None)
+        };
+        let handle = node.environment(spec, assignment).unwrap();
+        let source = handle.create().await.unwrap().record;
+        let request = SnapshotRequest {
+            kind: adx_core::snapshots::SnapshotKind::Regular,
+            operation_id: "unpublished".into(),
+            expected_revision: source.revision,
+            names: vec![],
+            timeout_seconds: 1,
+        };
+        *backend.unavailable_commit.lock().unwrap() = true;
+        let error = handle.snapshot(request.clone()).await.unwrap_err();
+        let expected = if journaled {
+            "publication timed out"
+        } else {
+            "Coordinator unavailable"
+        };
+        assert!(
+            matches!(error, Error::Unavailable(ref reason) if reason.contains(expected)),
+            "{error:?}"
+        );
+        // Fail the first release commit too. Only publication may repeat.
+        handle.tick().await.unwrap();
+        if journaled {
+            let pending = handle.sync().await.unwrap();
+            assert_eq!(pending.durability, Durability::Journaled);
+            assert_eq!(pending.record.revision, source.revision + 2);
+            assert_eq!(
+                handle
+                    .snapshot(SnapshotRequest {
+                        operation_id: "too-early".into(),
+                        expected_revision: pending.record.revision,
+                        ..request.clone()
+                    })
+                    .await
+                    .unwrap_err(),
+                Error::Unavailable("snapshot reservation release pending".into())
+            );
+            assert_eq!(
+                handle.sync().await.unwrap().record.revision,
+                pending.record.revision
+            );
+        } else {
+            assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+        }
+        *backend.unavailable_commit.lock().unwrap() = false;
+        if journaled {
+            handle.tick().await.unwrap();
+        } else {
+            // No more commands. The actor's retry must reach the sink on its own.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(2)).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while backend.committed_records.lock().unwrap()["environment"].revision
+                    == source.revision
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            tokio::time::resume();
+        }
+        assert!(backend.prepare_ids.lock().unwrap().is_empty());
+        assert!(!backend.events.lock().unwrap().iter().any(|e| matches!(
+            e.as_str(),
+            "abort" | "checkpoint-running" | "retire" | "remove"
+        )));
+        let after = backend.committed_records.lock().unwrap()["environment"].clone();
+        assert_eq!(after.revision, source.revision + 2);
+        assert_eq!(after.runtime, source.runtime);
+        assert!(after.resources_held && after.execution_artifacts.is_empty());
+        assert!(after
+            .observation
+            .as_ref()
+            .is_none_or(|o| o.capture.is_none()));
+        assert!(!std::fs::read_dir(temp.path())
+            .unwrap()
+            .any(|e| e.unwrap().path().is_dir()));
+        if let Some(journal) = journal {
+            assert_eq!(journal.pending().await.unwrap(), 0);
+        }
+        let saved = handle
+            .snapshot(SnapshotRequest {
+                operation_id: "next".into(),
+                expected_revision: after.revision,
+                timeout_seconds: 30,
+                ..request.clone()
+            })
+            .await
+            .unwrap();
+        // A different operation has advanced the source. The old request is stale.
+        assert_eq!(handle.snapshot(request).await.unwrap_err(), Error::Conflict);
+        let paused = handle
+            .pause(pause(saved.environment.record.revision))
+            .await
+            .unwrap();
+        assert_eq!(paused.record.state, EnvironmentState::Paused);
+    }
+}
+
+#[tokio::test]
+async fn failed_snapshot_reservation_replays_original_request() {
+    for (after_tick, fail_release) in [(false, false), (true, false), (false, true)] {
+        let (temp, backend, _, spec, assignment) = fixture();
+        backend
+            .declare_running_inputs
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        *backend.strict_revision.lock().unwrap() = true;
+        let node = shared_node(&temp, &backend, &spec, false);
+        let handle = node.environment(spec, assignment).unwrap();
+        let source = handle.create().await.unwrap().record;
+        let request = SnapshotRequest {
+            kind: adx_core::snapshots::SnapshotKind::Regular,
+            operation_id: "snapshot-retry".into(),
+            expected_revision: source.revision,
+            names: vec!["original".into()],
+            timeout_seconds: 30,
+        };
+        *backend.unavailable_commit.lock().unwrap() = true;
+        assert_eq!(
+            handle.snapshot(request.clone()).await.unwrap_err(),
+            Error::Unavailable("Coordinator unavailable".into())
+        );
+        if fail_release {
+            assert_eq!(
+                handle.snapshot(request.clone()).await.unwrap_err(),
+                Error::Unavailable("Coordinator unavailable".into())
+            );
+            assert!(backend.prepare_ids.lock().unwrap().is_empty());
+        }
+        *backend.unavailable_commit.lock().unwrap() = false;
+        if after_tick {
+            handle.tick().await.unwrap();
+        }
+        for changed in [
+            SnapshotRequest {
+                names: vec!["different".into()],
+                ..request.clone()
+            },
+            SnapshotRequest {
+                kind: adx_core::snapshots::SnapshotKind::Golden,
+                ..request.clone()
+            },
+            SnapshotRequest {
+                expected_revision: source.revision - 1,
+                ..request.clone()
+            },
+        ] {
+            assert_eq!(handle.snapshot(changed).await.unwrap_err(), Error::Conflict);
+        }
+        // The API server reuses the original expected revision on retries.
+        let saved = handle.snapshot(request.clone()).await.unwrap();
+        assert_eq!(saved.environment.record.runtime, source.runtime);
+        assert_eq!(
+            saved
+                .environment
+                .record
+                .last_operation
+                .unwrap()
+                .expected_revision,
+            source.revision
+        );
+        assert_eq!(
+            handle.snapshot(request).await.unwrap().snapshot,
+            saved.snapshot
+        );
+        assert_eq!(
+            backend.prepare_ids.lock().unwrap().as_slice(),
+            ["snapshot-retry"]
+        );
+        assert_eq!(
+            backend
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| *e == "checkpoint-running")
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
 async fn failed_reservation_discards_the_stage_and_allows_another_operation() {
     for workload in [false, true] {
         let (temp, backend, node, mut spec, assignment) = fixture();
