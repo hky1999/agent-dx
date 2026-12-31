@@ -528,6 +528,7 @@ pub(crate) fn spawn(
             spec,
             assignment,
             runtime: adx_core::Runtime {
+                control_auth: Default::default(),
                 control_token_hash: None,
                 id: runtime_id,
                 ip: None,
@@ -608,6 +609,7 @@ fn spawn_controller(
         next_run_timeout: None,
         capture_preparation: None,
         snapshot_publication: None,
+        snapshot_rejection: None,
         intent_retry: None,
         recovery_files: None,
         execution_files: vec![],
@@ -1397,6 +1399,7 @@ struct Controller {
     stopped_runtime_ids: Vec<String>,
     capture_preparation: Option<(adx_core::CompletedOperation, std::path::PathBuf)>,
     snapshot_publication: Option<snapshots::SnapshotPublication>,
+    snapshot_rejection: Option<Box<snapshots::SnapshotRejection>>,
     create_deadline: Option<tokio::time::Instant>,
     auto_pause_guard: Option<AutoPauseGuard>,
     demand: Arc<std::sync::atomic::AtomicU64>,
@@ -1485,7 +1488,7 @@ impl Controller {
     ) -> Result<std::collections::BTreeMap<String, String>> {
         let checkpoint = self.services.checkpoint.as_ref().ok_or(Error::Conflict)?;
         let store = &checkpoint.store;
-        store.validate_policy(policy)?;
+        store.validate_capture_policy(policy).await?;
         let Some((history, bind)) = self
             .execd_history()
             .filter(|_| policy != CheckpointStorage::Local && store.storage_alias() != "local")
@@ -1997,7 +2000,41 @@ impl Controller {
     }
 
     /// Arm the stream before calling either backend: Hello may precede the Start reply.
-    fn prepare_runtime_control(&mut self) -> Result<String> {
+    fn prepare_runtime_control(&mut self, restoring: bool) -> Result<Option<String>> {
+        let mode = self
+            .services
+            .runtime_control
+            .as_ref()
+            .map(|control| control.auth_mode())
+            .unwrap_or_default();
+        let source = self
+            .record
+            .checkpoint
+            .as_ref()
+            .or(self.record.snapshot_source.as_ref());
+        // A cold restart can still boot a pinned historical Execd. Only the
+        // current deployment or an execution already using source IP proves support.
+        let supports_source_ip = if restoring {
+            source.is_some_and(|cp| cp.supports_source_ip_control)
+        } else {
+            self.execd_pin.is_none()
+                || self.record.runtime.control_auth == adx_core::ControlAuthMode::SourceIp
+        };
+        self.record.runtime.control_auth = if supports_source_ip {
+            mode
+        } else {
+            adx_core::ControlAuthMode::Token
+        };
+        if !self.record.runtime.control_auth.is_token() {
+            self.record.runtime.control_token_hash = None;
+            self.record.runtime.ip = None;
+            self.services
+                .runtime_control
+                .as_ref()
+                .ok_or(Error::Conflict)?
+                .expect_runtime(&self.record)?;
+            return Ok(None);
+        }
         let mut bytes = [0u8; 32];
         getrandom::fill(&mut bytes)
             .map_err(|_| Error::Unavailable("cannot generate runtime control token".into()))?;
@@ -2005,7 +2042,24 @@ impl Controller {
         self.record.runtime.control_token_hash =
             Some(adx_protocol::runtime_stream::token_hash(&token));
         self.services.readiness.expect_runtime(&self.record)?;
-        Ok(token)
+        Ok(Some(token))
+    }
+
+    fn bind_runtime_control_ip(&self) -> Result<()> {
+        if !self.record.runtime.control_auth.is_token() {
+            self.services
+                .runtime_control
+                .as_ref()
+                .ok_or(Error::Conflict)?
+                .set_source_ip(&self.record)?;
+        }
+        Ok(())
+    }
+
+    fn retire_control(&self) {
+        if let Some(control) = &self.services.runtime_control {
+            control.retire(&self.record);
+        }
     }
 
     fn transition(&mut self, event: Event) -> Result<()> {
@@ -2071,6 +2125,8 @@ impl Controller {
         self.durability = Some(durability);
         if durability == Durability::Published {
             self.stopped_runtime_ids.clear();
+            // A tick can publish the release after the snapshot caller timed out.
+            self.finish_rejected_snapshot();
         }
         self.publish_view();
         self.clean_obsolete_checkpoints().await?;
@@ -2262,20 +2318,22 @@ impl Controller {
                     .checkpoint_supported(&self.record.spec.runtime_class)
                     .await?;
             }
-            let token = self.prepare_runtime_control()?;
+            let restoring = restore_checkpoint || self.record.spec.snapshot_id.is_some();
+            let token = self.prepare_runtime_control(restoring)?;
             let mut execution = self
                 .services
                 .sink
                 .prepare_execution(&self.record, &previous_runtime_id)
                 .await?;
             self.create_stage(adx_core::observation::CreateStage::RuntimeStart);
-            let restoring = restore_checkpoint || self.record.spec.snapshot_id.is_some();
             if !restart && !restoring {
                 self.select_vm_artifacts(&mut execution);
             }
             let launch = crate::RuntimeLaunch {
                 spec: &execution,
-                control_token: Some(&token),
+                control: token
+                    .as_deref()
+                    .map_or(crate::LaunchControl::SourceIp, crate::LaunchControl::Token),
             };
             let runtime_start_started = Instant::now();
             self.record.runtime.ip = Some(
@@ -2366,6 +2424,7 @@ impl Controller {
                     })
                     .await?,
             );
+            self.bind_runtime_control_ip()?;
             let runtime_start_ms = runtime_start_started.elapsed().as_secs_f64() * 1_000.0;
             // Fence, configure and open egress access before readiness is
             // observable: an access-managed runtime never reports Ready
@@ -2427,6 +2486,7 @@ impl Controller {
         let (runtime_start_ms, runtime_ready_ms, route_activate_ms) = match attempt {
             Ok(stages) => stages,
             Err(start_error) => {
+                self.retire_control();
                 let start_error = if matches!(start_error, Error::Unavailable(_))
                     && self
                         .create_deadline
@@ -2591,6 +2651,7 @@ impl Controller {
         self.services.metrics.remove(&self.metrics_registration);
         self.cleanup_pending
             .store(true, std::sync::atomic::Ordering::Release);
+        self.retire_control();
         let mut traffic_retired = false;
         let result = timeout(self.services.operation_timeout, async {
             self.services.routes.retire(&self.record).await?;
@@ -2615,9 +2676,6 @@ impl Controller {
                     }
                 }
             }
-            if let Some(control) = &self.services.runtime_control {
-                control.retire(&self.record);
-            }
             traffic_retired = egress_retired;
             self.services.runtime.remove(&self.record.runtime.id).await
         })
@@ -2639,11 +2697,21 @@ impl Controller {
             return Err(error);
         }
         self.record_stopped_runtime();
+        // A health event can stop the guest before rollback observes Failed.
+        // Snapshot dispatch clears this slot before a writer can start. Keep it
+        // on discard errors so a cleanup retry still owns the path.
+        if let Some((op, staged)) = &self.capture_preparation {
+            if op.kind == LifecycleKind::Snapshot {
+                let services = self.services.checkpoint.as_ref().ok_or(Error::Conflict)?;
+                services.store.discard_staged(staged).await?;
+            }
+        }
         self.failed_stop_pending = false;
         self.cleanup_pending
             .store(false, std::sync::atomic::Ordering::Release);
         self.capture_preparation = None;
         self.snapshot_publication = None;
+        self.snapshot_rejection = None;
         self.recovery_files = None;
         self.execution_files.clear();
         self.protection_pending.clear();
@@ -3076,6 +3144,7 @@ mod termination_operation_id_tests {
             state: EnvironmentState::Running,
             revision: 1,
             runtime: adx_core::Runtime {
+                control_auth: Default::default(),
                 id: runtime_id,
                 ip: None,
                 control_token_hash: None,

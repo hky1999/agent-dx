@@ -153,6 +153,17 @@ impl Controller {
         id: &str,
         staged: &Path,
     ) -> Result<()> {
+        self.release_rejected_capture(services, id, staged).await?;
+        self.sync().await?;
+        Ok(())
+    }
+
+    pub(super) async fn release_rejected_capture(
+        &mut self,
+        services: &crate::checkpoint::CheckpointServices,
+        id: &str,
+        staged: &Path,
+    ) -> Result<()> {
         // A lost abort acknowledgement must leave both the directory and
         // its reservation intact. A different operation cannot claim them.
         services
@@ -167,7 +178,6 @@ impl Controller {
             .await?;
         self.record.revision = self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
         self.durability = None;
-        self.sync().await?;
         Ok(())
     }
 
@@ -177,7 +187,7 @@ impl Controller {
         store: &dyn CheckpointAccess,
         staged: &Path,
     ) -> Result<()> {
-        let reserved = store.capture_references(staged)?;
+        let reserved = store.capture_references(staged).await?;
         store.discard_staged(staged).await?;
         self.capture_preparation = None;
         self.clear_capture();
@@ -232,7 +242,7 @@ impl Controller {
         staged: &Path,
         local_only: bool,
     ) -> Result<()> {
-        let refs = match Self::running_references(policy, store, staged, local_only) {
+        let refs = match Self::running_references(policy, store, staged, local_only).await {
             Ok(refs) => refs,
             Err(error) => {
                 // A replay may already have published a reservation. Only
@@ -255,13 +265,13 @@ impl Controller {
         Ok(())
     }
 
-    fn running_references(
+    async fn running_references(
         policy: &CapturePolicy,
         store: &dyn CheckpointAccess,
         staged: &Path,
         local_only: bool,
     ) -> Result<Vec<CheckpointArtifact>> {
-        let refs = store.capture_references(staged)?;
+        let refs = store.capture_references(staged).await?;
         if let CapturePolicy::DeclaredV1 { execution } = policy {
             let [a] = refs.as_slice() else {
                 return Err(Error::Conflict);
@@ -329,7 +339,7 @@ impl Controller {
             CapturePolicy::Independent => return Ok(CaptureInputs::Release),
             CapturePolicy::DeclaredV1 { execution } => execution,
         };
-        let references = store.capture_references(staged)?;
+        let references = store.capture_references(staged).await?;
         let [reserved] = references.as_slice() else {
             return Err(Error::Conflict);
         };

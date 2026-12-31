@@ -1,6 +1,9 @@
 //! Runtime cooperation and lifecycle requests. Storage is shared with Coordinator.
 pub use adx_checkpoint_storage::*;
-use adx_core::{EnvironmentRecord, Error, Result};
+use adx_core::{
+    runtime::{CheckpointPhase, RuntimePhase},
+    EnvironmentRecord, Error, Result,
+};
 use async_trait::async_trait;
 use std::time::Duration;
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +47,12 @@ pub struct ResumeRequest {
     pub run_timeout_seconds: Option<u64>,
     pub operation_id: String,
     pub expected_revision: u64,
+}
+
+/// Capabilities confirmed by this Prepare reply survive a later disconnect.
+#[derive(Default)]
+pub struct PreparedCheckpoint {
+    pub supports_source_ip_control: bool,
 }
 
 #[derive(Clone)]
@@ -119,7 +128,22 @@ pub trait CheckpointCooperation: Send + Sync {
         ))
     }
     /// Single checkpoint preparation entry with its fixed phase deadline.
-    async fn prepare_plan(&self, record: &EnvironmentRecord, plan: PreparePlan) -> Result<()>;
+    async fn prepare_plan(
+        &self,
+        record: &EnvironmentRecord,
+        plan: PreparePlan,
+    ) -> Result<PreparedCheckpoint>;
+    /// Resolve a failed snapshot prepare before any backend dispatch. An error
+    /// leaves the outcome unknown and the original reservation in place.
+    async fn rollback_snapshot_prepare(
+        &self,
+        record: &EnvironmentRecord,
+        id: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<RuntimePhase> {
+        self.abort_unstarted_until(record, id, deadline).await?;
+        Ok(RuntimePhase::Running)
+    }
     /// Caller guarantees the backend never started capture, either locally
     /// or via an explicit rejection from the backend before dispatch. Wait
     /// until the original execution is Running again, bounded by deadline.
@@ -142,7 +166,11 @@ pub(crate) fn abort_deadline(operation_timeout: std::time::Duration) -> tokio::t
 }
 #[async_trait]
 impl CheckpointCooperation for crate::runtime_control::RuntimeControlClient {
-    async fn prepare_plan(&self, record: &EnvironmentRecord, plan: PreparePlan) -> Result<()> {
+    async fn prepare_plan(
+        &self,
+        record: &EnvironmentRecord,
+        plan: PreparePlan,
+    ) -> Result<PreparedCheckpoint> {
         let status = self.status_until(record, plan.deadline).await?;
         let request = adx_core::runtime::PrepareCheckpoint {
             idle_revision: plan.idle_revision,
@@ -154,7 +182,9 @@ impl CheckpointCooperation for crate::runtime_control::RuntimeControlClient {
         };
         self.prepare_request_until(record, request, plan.deadline)
             .await
-            .map(|_| ())
+            .map(|status| PreparedCheckpoint {
+                supports_source_ip_control: status.supports_source_ip_control,
+            })
     }
     async fn workload_status(
         &self,
@@ -185,7 +215,6 @@ impl CheckpointCooperation for crate::runtime_control::RuntimeControlClient {
         self.finish_checkpoint(record, id, error).await.map(|_| ())
     }
     async fn resumed(&self, record: &EnvironmentRecord, id: &str) -> Result<()> {
-        use adx_core::runtime::{CheckpointPhase, RuntimePhase};
         if self.wait_resume_notification(record, id).await? {
             return Ok(());
         }
@@ -206,6 +235,43 @@ impl CheckpointCooperation for crate::runtime_control::RuntimeControlClient {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+    }
+    async fn rollback_snapshot_prepare(
+        &self,
+        record: &EnvironmentRecord,
+        id: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<RuntimePhase> {
+        // Status is a fresh, identity-checked request. A rejected prepare or a
+        // successful guest-side rollback leaves no barrier for Abort to undo.
+        let mut status = self.status_until(record, deadline).await?;
+        if status.phase == RuntimePhase::Prepared
+            && status
+                .checkpoint
+                .as_ref()
+                .is_some_and(|cp| cp.operation_id == id && cp.phase == CheckpointPhase::Prepared)
+        {
+            // The abort reply itself may be lost after Execd released the guest.
+            status = match self
+                .abort_request_until(record, id, status.revision, Some(deadline))
+                .await
+            {
+                Ok(aborted) => aborted,
+                Err(_) => self.status_until(record, deadline).await?,
+            };
+        }
+        if status.phase == RuntimePhase::Running
+            && (status.failure.is_some()
+                || status.checkpoint.as_ref().is_some_and(|cp| {
+                    matches!(
+                        cp.phase,
+                        CheckpointPhase::Preparing | CheckpointPhase::Prepared
+                    )
+                }))
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(status.phase)
     }
     async fn abort_unstarted_until(
         &self,

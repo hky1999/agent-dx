@@ -151,21 +151,28 @@ pub struct RuntimeRootfsIdentity {
     pub sha256: String,
 }
 
+/// Node-selected control endpoint authentication. Never persist a bearer in the spec.
+#[derive(Clone, Copy)]
+pub enum LaunchControl<'a> {
+    Disabled,
+    Token(&'a str),
+    SourceIp,
+}
+
 /// Inputs scoped to one Start/Restore. Forward the entire launch through adapters.
 /// Replaying the same execution must reuse the original token. Drivers may return
 /// a cached address without updating the credentials of the running Execd.
-/// Only callers without a control endpoint may omit the token. Never persist it in the spec.
 #[derive(Clone, Copy)]
 pub struct RuntimeLaunch<'a> {
     pub spec: &'a EnvironmentSpec,
-    pub control_token: Option<&'a str>,
+    pub control: LaunchControl<'a>,
 }
 
 impl<'a> From<&'a EnvironmentSpec> for RuntimeLaunch<'a> {
     fn from(spec: &'a EnvironmentSpec) -> Self {
         Self {
             spec,
-            control_token: None,
+            control: LaunchControl::Disabled,
         }
     }
 }
@@ -181,7 +188,7 @@ pub enum CapturePolicy {
 
 /// Only a definitive rejection before capture permits rolling back a
 /// prepared guest. Transport errors and timeouts are always uncertain.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum CaptureFailure {
     NotStarted(Error),
     Uncertain(Error),
@@ -313,6 +320,15 @@ pub trait RuntimeDriver: Send + Sync {
         _timeout: Duration,
     ) -> Result<()> {
         Err(Error::Invalid("runtime does not support checkpoint".into()))
+    }
+    /// Look up the original reply after caller cancellation. An absent reply
+    /// never authorizes another capture or publication of the staged files.
+    async fn running_capture_reply(
+        &self,
+        _runtime_id: &str,
+        _path: &std::path::Path,
+    ) -> Option<CaptureResult> {
+        None
     }
     /// Capture a local recovery point while keeping the same execution alive.
     async fn checkpoint_running(

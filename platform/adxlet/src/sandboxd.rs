@@ -96,6 +96,8 @@ enum StartState {
     Idle,
     Started(IpAddr),
     Settled,
+    // One terminal reply per execution. The RPC task can outlive its waiter.
+    CaptureReply(PathBuf, CaptureResult),
     Failed,
     UncertainStart,
     // Checkpoint may still be executing after its transport failed.
@@ -565,6 +567,13 @@ impl Sandboxd {
         let mut request = self
             .execution_request(launch, runtime_id, generation, devices, true)
             .await?;
+        if matches!(launch.control, crate::LaunchControl::SourceIp) {
+            // Restores overlay the checkpoint environment. Explicitly discard any old bearer.
+            request
+                .get_mut()
+                .envs
+                .insert("ADX_RUNTIME_CONTROL_TOKEN".into(), String::new());
+        }
         if let Some(origin) = origin {
             let context = adx_core::runtime::RuntimeRestore {
                 target: adx_core::runtime::RuntimeIdentity {
@@ -1041,11 +1050,22 @@ pub(crate) fn build_start_request(
         }
     }
     if let Some(address) = config.env.get("ADX_RUNTIME_CONTROL_ADDRESS") {
-        let token = launch
-            .control_token
-            .ok_or_else(|| Error::Invalid("runtime control requires an execution token".into()))?;
+        match launch.control {
+            crate::LaunchControl::Disabled => {
+                return Err(Error::Invalid(
+                    "runtime control requires explicit authentication".into(),
+                ))
+            }
+            crate::LaunchControl::Token(token) => {
+                envs.insert("ADX_RUNTIME_CONTROL_TOKEN".into(), token.to_owned());
+            }
+            crate::LaunchControl::SourceIp => {}
+        }
         envs.insert("ADX_RUNTIME_CONTROL_ADDRESS".into(), address.clone());
-        envs.insert("ADX_RUNTIME_CONTROL_TOKEN".into(), token.to_owned());
+    } else if matches!(launch.control, crate::LaunchControl::SourceIp) {
+        return Err(Error::Invalid(
+            "source_ip requires a runtime control endpoint".into(),
+        ));
     }
     envs.remove("ADX_RESTORE_ORIGIN");
     envs.remove(adx_core::runtime::RESTORE_DEADLINE_UNIX_MILLIS_ENV);
@@ -2086,6 +2106,13 @@ impl RuntimeDriver for Sandboxd {
                 CaptureFailure::NotStarted(error) | CaptureFailure::Uncertain(error) => error,
             })
     }
+    async fn running_capture_reply(&self, runtime_id: &str, path: &Path) -> Option<CaptureResult> {
+        let state = self.cell(runtime_id).lock_owned().await;
+        match &*state {
+            StartState::CaptureReply(output, result) if output == path => Some(result.clone()),
+            _ => None,
+        }
+    }
     async fn checkpoint_running(
         &self,
         runtime_id: &str,
@@ -2398,6 +2425,7 @@ impl Sandboxd {
             snapshot_type: "Full".into(),
         };
         let deadline = tokio::time::Instant::now() + duration;
+        let output = path.to_owned();
         let request = move |remaining: Duration| {
             let mut body = capture.clone();
             body.timeout_seconds = body.timeout_seconds.min(
@@ -2440,7 +2468,11 @@ impl Sandboxd {
             }
             match result {
                 Ok(_) => {
-                    *state = StartState::Settled;
+                    *state = if leave_running {
+                        StartState::CaptureReply(output, Ok(()))
+                    } else {
+                        StartState::Settled
+                    };
                     Ok(())
                 }
                 Err(error) => {
@@ -2456,8 +2488,9 @@ impl Sandboxd {
                             .map(|v| v.as_bytes())
                             .eq([b"not-started-v1".as_slice()])
                     {
-                        *state = StartState::Settled;
-                        return Err(CaptureFailure::NotStarted(unavailable(error)));
+                        let rejected = Err(CaptureFailure::NotStarted(unavailable(error)));
+                        *state = StartState::CaptureReply(output, rejected.clone());
+                        return rejected;
                     }
                     if !leave_running
                         && matches!(
@@ -3558,10 +3591,22 @@ mod tests {
             ..Config::default()
         };
         assert!(start_request((&spec).into(), "i-7", 7, &[], &config).is_err());
+        let source = crate::RuntimeLaunch {
+            spec: &spec,
+            control: crate::LaunchControl::SourceIp,
+        };
+        assert!(start_request(source, "i-7", 7, &[], &Config::default()).is_err());
+        let request = start_request(source, "i-7", 7, &[], &config).unwrap();
+        assert_eq!(
+            request.envs["ADX_RUNTIME_CONTROL_ADDRESS"],
+            "http://node:19003"
+        );
+        assert!(!request.envs.contains_key("ADX_RUNTIME_CONTROL_TOKEN"));
+        assert!(!request.envs.contains_key("ADX_RUNTIME_CONTROL_SECRET"));
         let token = "af".repeat(32);
         let launch = crate::RuntimeLaunch {
             spec: &spec,
-            control_token: Some(&token),
+            control: crate::LaunchControl::Token(&token),
         };
         let request = start_request(launch, "i-7", 7, &[], &config).unwrap();
         assert_eq!(
